@@ -131,6 +131,7 @@ mod tests {
         ));
         assert!(!authorized(&headers(None), &tokens));
         assert!(!authorized(&headers(Some("Bearer wrong")), &tokens));
+        // One byte short, then one byte too long: the compare is exact, never a prefix.
         assert!(!authorized(
             &headers(Some("Bearer correct-horse-batter")),
             &tokens
@@ -139,6 +140,7 @@ mod tests {
             &headers(Some("Bearer correct-horse-battery2")),
             &tokens
         ));
+        // No "Bearer " scheme prefix.
         assert!(!authorized(
             &headers(Some("correct-horse-battery")),
             &tokens
@@ -147,6 +149,7 @@ mod tests {
             &headers(Some("Basic correct-horse-battery")),
             &tokens
         ));
+        // The scheme prefix is matched case-sensitively.
         assert!(!authorized(
             &headers(Some("bearer correct-horse-battery")),
             &tokens

@@ -12,12 +12,17 @@ use crate::driver::{
 
 const READ_ONLY_PRIVILEGES: &[&str] = &["SELECT", "SHOW VIEW", "USAGE"];
 
+// MySQL collation id 63 is the binary charset; it marks BLOB/VARBINARY/BIT and
+// similar columns, which share wire types with TEXT but carry a text collation.
 const BINARY_CHARSET: u16 = 63;
 
 const DEFAULT_PORT: u16 = 3306;
 
 pub struct MySqlDriver {
     opts: Opts,
+    // One persistent connection, not a pool: tool calls are serial, and a single
+    // session keeps USE/SET/temp-table state stable across calls. `None` means the
+    // previous call hit a fatal (connection-level) error; the next call reconnects.
     conn: Mutex<Option<Conn>>,
     profile: &'static BackendProfile,
     read_only: bool,
@@ -116,6 +121,8 @@ impl Driver for MySqlDriver {
 
         match run_query(conn, sql, limits).await {
             Ok(output) => Ok(output),
+            // The connection is broken: drop it so the next call reconnects, and never
+            // silently retry the statement; if it was a write, a retry could run it twice.
             Err(e) if e.is_fatal() => {
                 *guard = None;
                 Err(anyhow::Error::new(e).context(self.profile.connection_lost(self.read_only)))
@@ -125,6 +132,10 @@ impl Driver for MySqlDriver {
     }
 }
 
+/// Run one sql_exec payload, consuming every result set before returning. A set
+/// left pending would hand its bytes (and any buffered error packet) to the next
+/// tool call. Rows past a cap are still read off the wire and dropped, which costs
+/// nothing extra since the server has already sent them.
 async fn run_query(conn: &mut Conn, sql: &str, limits: Limits) -> mysql_async::Result<QueryOutput> {
     let mut result = conn.query_iter(sql).await?;
 
@@ -144,6 +155,7 @@ async fn run_query(conn: &mut Conn, sql: &str, limits: Limits) -> mysql_async::R
             match result.next().await {
                 Ok(Some(row)) => {
                     if truncated {
+                        // Already capped; keep draining the set off the wire, store nothing.
                         continue;
                     }
                     if limits.max_rows != 0 && rows.len() as u64 >= limits.max_rows {
@@ -199,6 +211,11 @@ async fn run_query(conn: &mut Conn, sql: &str, limits: Limits) -> mysql_async::R
         if error.is_some() {
             break;
         }
+        // `is_empty()` lies when a later statement failed: mysql_async parks that ERR
+        // packet in the connection and reading it cleared the status flags, so neither
+        // has_rows nor more_results can see it. One more next() surfaces the parked error
+        // and clears it so it cannot poison the next call; on a truly empty result this
+        // probe touches no I/O and returns Ok(None).
         if result.is_empty() {
             match result.next().await {
                 Ok(_) => {}
@@ -212,6 +229,12 @@ async fn run_query(conn: &mut Conn, sql: &str, limits: Limits) -> mysql_async::R
     Ok(QueryOutput { result_sets, error })
 }
 
+/// Map a MySQL value to JSON: NULL, number, or string, with binary data kept as
+/// hex. query_iter uses the text protocol, so non-NULL values arrive as Bytes
+/// regardless of declared type; numeric columns are coerced back to JSON numbers
+/// from the column metadata. DECIMAL/NEWDECIMAL stay strings so precision is never
+/// lost to a float. Binary-charset columns (BLOB/VARBINARY/BIT/GEOMETRY) are hex,
+/// since lossy UTF-8 would corrupt them.
 fn value_to_json(value: &Value, column: &Column) -> serde_json::Value {
     use serde_json::Value as J;
     let bytes = match value {
@@ -220,6 +243,8 @@ fn value_to_json(value: &Value, column: &Column) -> serde_json::Value {
         Value::UInt(u) => return J::from(*u),
 
         Value::Float(f) => {
+            // Round-trip through the f32's shortest decimal form rather than `as f64`,
+            // which would surface noise digits (0.1f32 becomes 0.10000000149... as f64).
             return f
                 .to_string()
                 .parse::<f64>()
@@ -294,9 +319,12 @@ fn format_temporal(value: &Value) -> String {
     }
 }
 
+/// Inspect one SHOW GRANTS line. Returns Some(reason) if it permits mutation (or
+/// cannot be verified, such as a role grant), or None if it is read-only.
 fn grant_violation(line: &str) -> Option<String> {
     let upper = line.trim().to_uppercase();
 
+    // WITH GRANT OPTION lets the account grant itself anything later.
     if upper.contains("WITH GRANT OPTION") {
         return Some("WITH GRANT OPTION".to_string());
     }
@@ -306,10 +334,16 @@ fn grant_violation(line: &str) -> Option<String> {
         None => return Some("unrecognized grant statement".to_string()),
     };
 
+    // Strip column-level lists like `SELECT (col1, col2)` before locating the ` ON `
+    // clause: a column name containing " ON " could otherwise truncate the privilege
+    // list early and hide later privileges. Doing it first also keeps inner commas
+    // from breaking the split below.
     let rest = strip_parens(rest);
 
     let privileges = match rest.find(" ON ") {
         Some(idx) => &rest[..idx],
+        // No ON clause means a role grant (GRANT rolename TO user). MariaDB does not
+        // expand roles in SHOW GRANTS, so they cannot be verified; refuse.
         None => return Some(format!("role or unverifiable grant: {}", line.trim())),
     };
 
@@ -325,6 +359,7 @@ fn grant_violation(line: &str) -> Option<String> {
     None
 }
 
+/// Remove parenthesized segments (column lists) from a privilege list.
 fn strip_parens(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut depth = 0usize;
@@ -369,11 +404,14 @@ mod tests {
 
     #[test]
     fn column_name_containing_on_cannot_hide_privileges() {
+        // The " on " inside the backquoted column name must not be mistaken for the ON
+        // clause; the UPDATE after it still has to be caught.
         assert!(
             grant_violation("GRANT SELECT (`a on b`), UPDATE (c) ON `app`.`t` TO `x`@`%`")
                 .is_some()
         );
 
+        // Same shape but genuinely read-only stays accepted.
         assert!(grant_violation("GRANT SELECT (`a on b`, c) ON `app`.`t` TO `x`@`%`").is_none());
     }
 }

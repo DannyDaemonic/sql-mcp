@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+/// Treat a `0` seconds setting as "disabled" (`None`), otherwise a `Duration`.
 fn secs_or_none(secs: u64) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs))
 }
@@ -349,6 +350,12 @@ impl ConfigSection {
     }
 }
 
+// Where each section's keys live, reusing the `*_KEYS` arrays that already drive
+// rejection so there is no second canonical-key list to keep in sync. Order
+// matters: `database` names both the [database] table (Root) and the network
+// database name (Database). The misplaced-key scan takes the first match, so
+// Database must precede Root; a stray top-level `database = ...` reads as the net
+// db name, and a bare top-level scalar is rejected by the as_table() check anyway.
 const SECTIONS: &[(ConfigSection, &[&[&str]])] = &[
     (
         ConfigSection::Database,
@@ -415,6 +422,9 @@ fn reject_keys(section: ConfigSection, table: &toml::Table, known: &[&str]) -> R
 }
 
 fn misplaced_key_message(section: ConfigSection, key: &str) -> Option<String> {
+    // A key that belongs to this section but was still rejected (e.g. a net key
+    // under a sqlite [database]) is a context mismatch, not a misplacement; let
+    // the normal "unknown key" path handle it.
     let belongs_here = |s: ConfigSection| {
         SECTIONS
             .iter()
@@ -631,6 +641,9 @@ mod tests {
         let err = super::reject_unknown_keys(&table).unwrap_err().to_string();
         assert!(err.contains("\"host\""), "{err}");
 
+        // `database` is a network key, so under a sqlite [database] it is simply unknown:
+        // the section context is right (it is a [database] table), only the driver is wrong,
+        // so this is not reported as a misplacement.
         let table: toml::Table =
             toml::from_str("[database]\ndriver = \"sqlite\"\npath = \"/a.db\"\ndatabase = \"app\"")
                 .unwrap();
@@ -659,6 +672,7 @@ mod tests {
         };
         let token = "0123456789abcdef0123456789abcdef";
 
+        // No [http] table: stdio transport, no server.
         assert!(cfg("").http().unwrap().is_none());
 
         let http = cfg(&format!(
@@ -674,6 +688,7 @@ mod tests {
         assert!(http.session_idle_timeout.is_none());
         assert_eq!(http.eviction_grace.unwrap().as_secs(), 300);
 
+        // eviction_grace = 0 maps to None as long as the idle timeout still reclaims sessions.
         let http = cfg(&format!(
             "[http]\nlisten = \"127.0.0.1:8650\"\ntoken = \"{token}\"\n\
              session_idle_timeout = 60\neviction_grace = 0"
@@ -684,6 +699,7 @@ mod tests {
         assert_eq!(http.session_idle_timeout.unwrap().as_secs(), 60);
         assert!(http.eviction_grace.is_none());
 
+        // Disabling both reclaim mechanisms is rejected: the pool would lock out new sessions.
         let err = cfg(&format!(
             "[http]\nlisten = \"127.0.0.1:8650\"\ntoken = \"{token}\"\n\
              session_idle_timeout = 0\neviction_grace = 0"
@@ -701,6 +717,8 @@ mod tests {
         .unwrap();
         assert_eq!(http.tokens.len(), 2);
 
+        // [http] with no token is refused: HTTP always requires auth, with no localhost
+        // carve-out (stdio is the no-auth local transport).
         let err = cfg("[http]\nlisten = \"127.0.0.1:8650\"")
             .http()
             .unwrap_err()
@@ -734,6 +752,7 @@ mod tests {
             .http()
             .is_err()
         );
+        // listen must be a numeric IP:port, not a hostname.
         assert!(
             cfg(&format!(
                 "[http]\nlisten = \"localhost:8650\"\ntoken = \"{token}\""
@@ -816,6 +835,8 @@ mod tests {
             "{message}"
         );
 
+        // `database` maps to both Root (the table) and Database (the net db name); a stray
+        // one under [http] is read as the net db name, not a request for a table.
         let message = err(r#"
             [database]
             driver = "postgres"

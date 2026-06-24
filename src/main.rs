@@ -235,6 +235,9 @@ async fn main() -> Result<()> {
             let keep = factory.requires_lifetime_keeper();
             let servers = SqlServerFactory::new(factory, pool, read_only, limits);
 
+            // Hold the validated connection open as a keeper so a shared in-memory
+            // database outlives sessions connecting and being evicted; for every other
+            // backend `then_some` drops it here, closing the validation connection.
             let _keeper = keep.then_some(driver);
             http::serve(servers, http).await?
         }

@@ -147,6 +147,9 @@ pub trait Driver: Send + Sync {
     async fn exec(&self, sql: &str, limits: Limits) -> Result<QueryOutput>;
 }
 
+// A process-unique name for a shared-cache in-memory database. Unique per factory so that
+// parallel test factories (and any future multi-database process) never collide on one name;
+// in production there is exactly one such factory.
 fn next_memory_uri() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -160,6 +163,9 @@ pub struct DriverFactory {
     read_only: bool,
     profile: &'static BackendProfile,
 
+    // For sqlite `:memory:`, the internal shared-cache URI every connection (the keeper
+    // and each session) opens so they share one in-memory database. `None` for backends
+    // whose data lives outside any single connection (file sqlite, network).
     memory_uri: Option<String>,
 }
 
@@ -187,6 +193,11 @@ impl DriverFactory {
         self.profile.name()
     }
 
+    /// Whether this backend's database exists only as long as a connection holds it open,
+    /// so the server must keep a dedicated keeper connection alive for the process lifetime.
+    /// True only for sqlite `:memory:`: its shared-cache in-memory database is destroyed when
+    /// its last connection closes. This is about database lifetime, not session sharing;
+    /// sessions still get their own ordinary connections.
     pub fn requires_lifetime_keeper(&self) -> bool {
         self.memory_uri.is_some()
     }
@@ -255,6 +266,9 @@ impl ConnectionPool {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    // Must be called with a `Weak` derived from a live `Arc<SessionDriver>`. If the
+    // entry were inserted while the strong count is still 0 (e.g. mid-construction),
+    // a concurrent `reserve` could prune it via the strong_count retain below.
     fn register(&self, id: u64, session: Weak<SessionDriver>) {
         self.entries.lock().unwrap().insert(
             id,
@@ -396,6 +410,9 @@ struct SessionDriver {
 
 impl SessionDriver {
     fn new(factory: Arc<DriverFactory>, pool: Arc<ConnectionPool>) -> Arc<Self> {
+        // Allocate the id, build the Arc, then register a Weak from the *live* Arc.
+        // Registering before the Arc exists would expose an entry whose strong count
+        // is still 0 to a concurrent reserve()'s pruning retain.
         let id = pool.allocate_id();
         let session = Arc::new(Self {
             factory,
@@ -549,6 +566,7 @@ mod tests {
             panic!("memory factories must resolve a shared-cache uri");
         };
 
+        // Distinct names so independent in-memory databases never collide in one process.
         assert_ne!(ua, ub);
         assert!(
             ua.contains("mode=memory") && ua.contains("cache=shared"),
@@ -563,17 +581,21 @@ mod tests {
 
     #[test]
     fn cap_cell_truncates_at_char_boundary_and_marks() {
+        // `\u{00E9}` is 2 bytes, spanning indices 9 and 10, so a cap of 10 lands mid-character.
         let long = format!("{}\u{00E9} tail", "x".repeat(9));
         let capped = cap_cell(serde_json::Value::String(long.clone()), 10);
         let serde_json::Value::String(s) = capped else {
             panic!("expected string");
         };
 
+        // The cut backs up to byte 9 (the boundary before `\u{00E9}`); the marker still
+        // reports the full original length, 16 = 9 + 2 + len(" tail").
         assert!(
             s.starts_with("xxxxxxxxx\u{2026}[truncated; 16 bytes total]"),
             "{s}"
         );
 
+        // Below the cap, and with the cap disabled (0): returned unchanged.
         let v = serde_json::Value::String("short".into());
         assert_eq!(cap_cell(v.clone(), 10), v);
         let big = serde_json::Value::String("y".repeat(100));

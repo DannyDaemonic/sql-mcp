@@ -25,6 +25,9 @@ impl SqliteDriver {
         read_only: bool,
         memory_uri: Option<&str>,
     ) -> Result<Self> {
+        // For `:memory:`, the factory hands us a shared-cache URI so the keeper and every
+        // session open the same in-memory database. With no URI a bare `:memory:` stays
+        // private to this one connection (the form direct unit tests rely on).
         let shared_memory = if config.is_memory() { memory_uri } else { None };
 
         let mut flags = if read_only {
@@ -37,6 +40,8 @@ impl SqliteDriver {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
         if shared_memory.is_some() {
+            // `cache=shared` in the URI already enables shared cache; the flag restates it
+            // so the intent is unmissable, and SQLITE_OPEN_URI is required to parse the URI.
             flags |= OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
         }
 
@@ -242,6 +247,8 @@ mod tests {
         SqliteDriver::connect(&config, &SQLITE_PROFILE, false, None).unwrap()
     }
 
+    // A connection to a named shared-cache in-memory database, as the factory hands out for
+    // `:memory:`. Each test passes a URI unique to it so parallel tests stay isolated.
     fn shared_memory_driver(uri: &str) -> SqliteDriver {
         let config: SqliteConfig = toml::from_str("path = \":memory:\"").unwrap();
         SqliteDriver::connect(&config, &SQLITE_PROFILE, false, Some(uri)).unwrap()
@@ -282,7 +289,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-        }
+        } // session connection closes; the keeper still holds the database open
         let next = shared_memory_driver(uri);
         let out = next.exec("SELECT v FROM t", NO_LIMITS).await.unwrap();
         assert_eq!(out.result_sets[0].rows[0][0], serde_json::json!("x"));
@@ -296,7 +303,7 @@ mod tests {
             only.exec("CREATE TABLE t (v TEXT)", NO_LIMITS)
                 .await
                 .unwrap();
-        }
+        } // the only connection closes, so the shared in-memory database is destroyed
         let fresh = shared_memory_driver(uri);
         assert!(fresh.exec("SELECT v FROM t", NO_LIMITS).await.is_err());
     }
@@ -315,11 +322,11 @@ mod tests {
             .unwrap();
         assert!(out.error.is_none());
         assert_eq!(out.result_sets.len(), 3);
-        assert_eq!(out.result_sets[0].rows_affected, Some(0));
+        assert_eq!(out.result_sets[0].rows_affected, Some(0)); // CREATE: DDL, not a stale count
         assert_eq!(out.result_sets[1].rows_affected, Some(1));
         assert_eq!(out.result_sets[1].last_insert_id, Some(1));
         assert_eq!(out.result_sets[2].rows_affected, Some(1));
-        assert_eq!(out.result_sets[2].last_insert_id, None);
+        assert_eq!(out.result_sets[2].last_insert_id, None); // UPDATE changed a row, inserted none
     }
 
     #[tokio::test]
@@ -344,6 +351,7 @@ mod tests {
         );
         assert!(out.error.as_deref().is_some_and(|e| e.contains("missing")));
 
+        // A lone failing statement (nothing succeeded first) errors the whole call instead.
         assert!(
             driver
                 .exec("SELECT * FROM missing", NO_LIMITS)
@@ -351,6 +359,7 @@ mod tests {
                 .is_err()
         );
 
+        // The connection is still healthy afterwards.
         let ok = driver.exec("SELECT 42", NO_LIMITS).await.unwrap();
         assert_eq!(ok.result_sets[0].rows[0][0], serde_json::json!(42));
     }
@@ -378,6 +387,7 @@ mod tests {
         assert!(out.result_sets[0].truncated);
         assert_eq!(out.result_sets[0].rows.len(), 2);
 
+        // The INSERT after the truncated SELECT still ran: truncation caps output, not execution.
         assert_eq!(out.result_sets[1].rows_affected, Some(1));
         let count = driver
             .exec("SELECT COUNT(*) FROM n", NO_LIMITS)

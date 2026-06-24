@@ -19,6 +19,8 @@ use crate::driver::{
 
 const DEFAULT_PORT: u16 = 5432;
 
+/// Appended to a mid-batch error so the model never assumes the call's earlier statements
+/// took effect, and knows how to recover if it opened its own explicit transaction.
 const ROLLBACK_NOTE: &str = " (all statements of one call run in a single transaction: earlier \
      statements from this call were rolled back, unless the call issued its own BEGIN/COMMIT; \
      any explicit transaction left open is now aborted, and a later call must run ROLLBACK, or \
@@ -27,7 +29,12 @@ const ROLLBACK_NOTE: &str = " (all statements of one call run in a single transa
 pub struct PostgresDriver {
     pg_config: tokio_postgres::Config,
 
+    // `None` means plaintext (NoTls). Kept as the rustls config, not the connector, so
+    // each reconnect builds a fresh adapter from it.
     tls: Option<rustls::ClientConfig>,
+    // One persistent session like the other network driver: tool calls are serial and a
+    // single session keeps SET/temp-table state stable. `None` means the previous call hit
+    // a connection-level error; the next call reconnects.
     client: Mutex<Option<Client>>,
     profile: &'static BackendProfile,
     read_only: bool,
@@ -49,6 +56,8 @@ impl PostgresDriver {
             pg_config.dbname(db);
         }
 
+        // Require or Disable, never Prefer: `tls = true` against a server without TLS must
+        // fail loudly, and `tls = false` must never silently upgrade.
         pg_config.ssl_mode(if config.tls {
             SslMode::Require
         } else {
@@ -72,6 +81,9 @@ impl PostgresDriver {
     }
 }
 
+/// Open a connection and spawn its Connection task, which drives all socket I/O for the
+/// Client. When it ends (server shutdown, network drop) its error goes to stderr (stdout
+/// is the MCP transport), and exec notices the dead client on the next call.
 async fn establish(
     pg_config: &tokio_postgres::Config,
     tls: &Option<rustls::ClientConfig>,
@@ -150,6 +162,8 @@ impl Driver for PostgresDriver {
         scan_default_acls(client, &reach, &mut violations).await?;
 
         if !violations.is_empty() {
+            // A superuser reaches every role and owns thousands of catalog objects; cap
+            // the listing so the refusal stays readable.
             const MAX_LISTED: usize = 25;
             let total = violations.len();
             let mut listed = violations;
@@ -180,6 +194,9 @@ impl Driver for PostgresDriver {
                 );
             }
 
+            // The connection died between calls (its spawned task ended). Surface it like a
+            // mid-call fatal error rather than silently reconnecting: the model must learn
+            // the session state is gone before running anything that assumed it.
             Some(client) if client.is_closed() => {
                 *guard = None;
                 bail!("{}", self.profile.connection_lost(self.read_only));
@@ -190,11 +207,16 @@ impl Driver for PostgresDriver {
 
         match run_query(client, sql, limits).await {
             Ok(output) => Ok(output),
+            // Broken connection: drop it so the next call reconnects, and never retry the
+            // statement; if it was a write, a retry could run it twice.
             Err(e) if e.is_closed() => {
                 *guard = None;
                 Err(anyhow::Error::new(e).context(self.profile.connection_lost(self.read_only)))
             }
 
+            // Not a server-reported SQL error and not flagged closed: a protocol-level
+            // failure (COPY FROM STDIN / TO STDOUT does this). Session state is unknowable,
+            // so drop the client now and let the next call reconnect cleanly.
             Err(e) if e.as_db_error().is_none() => {
                 *guard = None;
                 Err(anyhow::Error::new(e).context(format!(
@@ -211,10 +233,17 @@ impl Driver for PostgresDriver {
     }
 }
 
+/// Render a tokio_postgres::Error usefully: its Display is only a category ("db error",
+/// "error communicating with the server"); the real server message lives in the source
+/// chain, which the model would otherwise never see.
 fn error_text(e: &tokio_postgres::Error) -> String {
     if let Some(db) = e.as_db_error() {
         let mut text = db.to_string();
 
+        // 25P02: a failed statement inside an explicit transaction (BEGIN without
+        // COMMIT/ROLLBACK) left the session aborted in an earlier call. The driver never
+        // rolls back for the caller (that would destroy ROLLBACK TO <savepoint>), so it
+        // states the way out instead.
         if db.code() == &SqlState::IN_FAILED_SQL_TRANSACTION {
             text.push_str(
                 " (an explicit transaction opened by an earlier call is in a failed state; \
@@ -232,6 +261,10 @@ fn error_text(e: &tokio_postgres::Error) -> String {
     text
 }
 
+/// Run one sql_exec payload over the simple-query protocol, streaming. Rows past a cap are
+/// still consumed (the server has already sent them) but not materialized. When a statement
+/// fails, the server discards the rest of the batch and rolls back the implicit transaction;
+/// tokio-postgres consumes the response internally, so the connection stays clean.
 async fn run_query(
     client: &Client,
     sql: &str,
@@ -244,6 +277,8 @@ async fn run_query(
     let mut error = None;
     let mut spent_bytes: u64 = 0;
 
+    // The in-progress row-returning statement: columns arrive first (RowDescription), then
+    // its rows, then its CommandComplete.
     let mut current: Option<(Vec<String>, Vec<Vec<serde_json::Value>>, bool)> = None;
 
     while let Some(message) = stream.next().await {
@@ -294,6 +329,8 @@ async fn run_query(
             Ok(SimpleQueryMessage::CommandComplete(n)) => match current.take() {
                 Some(set) => result_sets.push(finish_set(set)),
 
+                // Column-less statement (INSERT/UPDATE/DDL): n is rows affected (0 for DDL).
+                // PostgreSQL has no last-insert-id; the tool points at INSERT ... RETURNING.
                 None => result_sets.push(ResultSet {
                     columns: Vec::new(),
                     rows: Vec::new(),
@@ -303,16 +340,23 @@ async fn run_query(
                 }),
             },
 
+            // SimpleQueryMessage is non_exhaustive; ignore future kinds.
             Ok(_) => {}
 
+            // Closed or protocol-level failures are fatal to the session; the whole call
+            // fails and exec discards the client.
             Err(e) if e.is_closed() || e.as_db_error().is_none() => return Err(e),
             Err(e) => {
                 if let Some(set) = current.take() {
                     result_sets.push(finish_set(set));
                 }
+                // First statement failed: fail the whole call, matching the other backends.
                 if result_sets.is_empty() {
                     return Err(e);
                 }
+                // A later statement failed mid-batch. Keep what succeeded and report the
+                // error in-band, with the rollback note: unlike the other backends the
+                // earlier statements' effects are gone even though their reads were real.
                 error = Some(format!("{}{ROLLBACK_NOTE}", error_text(&e)));
                 break;
             }
@@ -336,11 +380,28 @@ fn finish_set(
     }
 }
 
+// ---- Read-only assertion ----
+//
+// Each scan fetches raw facts from the catalogs and leaves the verdict to a small pure
+// function (unit-tested below), mirroring mysql.rs's grant_violation. The scans cover role
+// attributes and predefined-role memberships, memberships held WITH ADMIN OPTION, object
+// ownership, relation/column/large-object ACLs, schema ACLs, the current database's ACL
+// (where the implicit default grants PUBLIC TEMP), parameter ACLs (PostgreSQL 15+), and
+// default ACLs for future objects. Every entry's is_grantable flag is checked too: any
+// privilege held WITH GRANT OPTION is privilege mutation, however harmless the privilege.
+
+/// Decides which roles count as reachable from the connecting account: it can use a role's
+/// privileges if the membership confers INHERIT (pg_has_role 'USAGE') or can be assumed with
+/// SET ROLE (pg_has_role 'SET', PostgreSQL 16+). Plain 'MEMBER' would be broader on 16+, also
+/// matching memberships granted WITH SET FALSE, INHERIT FALSE whose privileges are not usable.
+/// Before 16 every membership is SET ROLE-able, so 'MEMBER' is exact there. Role attributes
+/// are stricter: never inherited, only exercised by becoming the role, so they use set_pred.
 struct Reach {
     version_num: i32,
 }
 
 impl Reach {
+    /// Can current_user use or assume the role whose oid is `oid_expr`?
     fn pred(&self, oid_expr: &str) -> String {
         if self.version_num >= 160000 {
             format!(
@@ -352,6 +413,8 @@ impl Reach {
         }
     }
 
+    /// Can current_user become the role (SET ROLE)? Required for role attributes, which an
+    /// inherit-only membership never confers.
     fn set_pred(&self, oid_expr: &str) -> String {
         if self.version_num >= 160000 {
             format!("pg_has_role(current_user, {oid_expr}, 'SET')")
@@ -360,15 +423,22 @@ impl Reach {
         }
     }
 
+    /// The common ACL-grantee form: PUBLIC (oid 0) or a reachable role. The oid-0 guard must
+    /// come first, since pg_has_role errors on oid 0.
     fn grantee_pred(&self) -> String {
         format!("(a.grantee = 0 OR {})", self.pred("a.grantee"))
     }
 
+    /// pg_parameter_acl (GRANT SET/ALTER SYSTEM ON PARAMETER) exists since PostgreSQL 15.
     fn has_parameter_acl(&self) -> bool {
         self.version_num >= 150000
     }
 }
 
+/// Predefined roles that confer only read access. Membership in any other pg_* role
+/// disqualifies: their powers (pg_write_all_data, pg_maintain's REFRESH MATERIALIZED VIEW,
+/// pg_write_server_files) never appear in any ACL, so this name allowlist is the only way to
+/// catch them.
 const SAFE_PREDEFINED_ROLES: &[&str] = &[
     "pg_read_all_data",
     "pg_read_all_settings",
@@ -384,6 +454,7 @@ fn violation(finding: impl AsRef<str>, reason: &str, fix: &str) -> String {
     )
 }
 
+/// Run a catalog query and return its rows as text cells (`None` is NULL).
 async fn catalog_rows(client: &Client, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
     let messages = client
         .simple_query(sql)
@@ -485,6 +556,9 @@ async fn scan_admin_options(
     Ok(())
 }
 
+/// Object ownership across every object class with an owner column. An owner can ALTER/DROP
+/// its object with no ACL entry to inspect, so a read-only account (and every role it can
+/// reach) must own nothing.
 async fn scan_ownership(
     client: &Client,
     reach: &Reach,
@@ -653,6 +727,8 @@ async fn scan_ownership(
         owner_stx = reach.pred("sx.stxowner"),
     );
 
+    // pg_subscription is only readable by ordinary roles since PostgreSQL 15; before that,
+    // owning a subscription required superuser, which scan_roles already refuses.
     if reach.version_num >= 150000 {
         sql.push_str(&format!(
             r#"
@@ -895,6 +971,9 @@ async fn scan_schema_acls(
     Ok(())
 }
 
+/// The current database's ACL. The trap: a NULL datacl is not "no grants", it is the implicit
+/// default, which grants PUBLIC both CONNECT and TEMP. TEMP is revocable, so unlike SQLite it
+/// gets no carve-out; the operator must revoke it for the account to qualify.
 async fn scan_database_acl(
     client: &Client,
     reach: &Reach,
@@ -1094,6 +1173,9 @@ fn relation_acl_violation(relkind: &str, name: &str, privilege: &str) -> Option<
         return None;
     }
 
+    // Stock-PostgreSQL carve-out: PUBLIC holds UPDATE on the pg_settings view, where UPDATE
+    // is the SQL spelling of SET; it changes session-local settings only, never persistent
+    // state. Only that exact relation and privilege.
     if relkind == "v" && name == "pg_catalog.pg_settings" && privilege == "UPDATE" {
         return None;
     }
@@ -1128,6 +1210,9 @@ fn predefined_role_violation(rolname: &str) -> Option<String> {
     )
 }
 
+/// Build the rustls config. `tls = true` alone verifies against the built-in webpki roots;
+/// `tls_ca` replaces them with the given PEM bundle; `tls_insecure` skips certificate and
+/// hostname verification entirely. config.rs has already rejected contradictory combinations.
 fn build_tls(config: &NetConfig) -> Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder();
     if config.tls_insecure {
@@ -1159,6 +1244,9 @@ fn build_tls(config: &NetConfig) -> Result<rustls::ClientConfig> {
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
+/// `tls_insecure`: accept any certificate for any hostname. The handshake itself stays sound
+/// (signature verification still delegates to the real provider); only the trust decision is
+/// skipped.
 #[derive(Debug)]
 struct AcceptAnyServerCert {
     provider: Arc<rustls::crypto::CryptoProvider>,
@@ -1245,12 +1333,16 @@ mod tests {
             );
         }
 
+        // USAGE is harmless on schemas but not on sequences: it permits nextval.
         assert!(relation_acl_violation("S", "app.s", "USAGE").is_some());
         assert!(relation_acl_violation("S", "app.s", "UPDATE").is_some());
 
+        // Large objects: anything beyond SELECT writes their data.
         assert!(relation_acl_violation("L", "large object 1", "SELECT").is_none());
         assert!(relation_acl_violation("L", "large object 1", "UPDATE").is_some());
 
+        // The one stock carve-out: UPDATE on the pg_settings view is SET in disguise
+        // (session-local). Only that exact relation and privilege, as the rest pin down.
         assert!(relation_acl_violation("v", "pg_catalog.pg_settings", "UPDATE").is_none());
         assert!(relation_acl_violation("v", "pg_catalog.pg_settings", "INSERT").is_some());
         assert!(relation_acl_violation("r", "pg_catalog.pg_settings", "UPDATE").is_some());
@@ -1265,15 +1357,18 @@ mod tests {
         assert!(default_acl_violation("n", "USAGE").is_none());
         assert!(default_acl_violation("T", "USAGE").is_none());
         assert!(default_acl_violation("r", "INSERT").is_some());
-        assert!(default_acl_violation("S", "USAGE").is_some());
+        assert!(default_acl_violation("S", "USAGE").is_some()); // future nextval
         assert!(default_acl_violation("n", "CREATE").is_some());
     }
 
     #[test]
     fn misc_acl_allows_only_passive_usage() {
+        // USAGE on a type/domain or language is passive (trusted languages grant it to
+        // PUBLIC anyway).
         assert!(misc_acl_violation("TYPE", "USAGE").is_none());
         assert!(misc_acl_violation("LANGUAGE", "USAGE").is_none());
 
+        // USAGE on FDW objects creates catalog state; tablespace CREATE places objects.
         assert!(misc_acl_violation("FOREIGN DATA WRAPPER", "USAGE").is_some());
         assert!(misc_acl_violation("FOREIGN SERVER", "USAGE").is_some());
         assert!(misc_acl_violation("TABLESPACE", "CREATE").is_some());
@@ -1286,20 +1381,26 @@ mod tests {
         assert!(parameter_acl_violation("SET").is_none());
         assert!(parameter_acl_violation("ALTER SYSTEM").is_some());
 
+        // Unknown future parameter privileges fail closed.
         assert!(parameter_acl_violation("CONFIGURE").is_some());
     }
 
     #[test]
     fn reachability_predicate_tracks_server_version() {
+        // PostgreSQL 16+ distinguishes usable memberships (INHERIT or SET ROLE) from inert
+        // ones (WITH SET FALSE, INHERIT FALSE).
         let modern = Reach {
             version_num: 160000,
         };
         assert!(modern.pred("oid").contains("'USAGE'"));
         assert!(modern.pred("oid").contains("'SET'"));
 
+        // Attributes need SET ROLE specifically, never inheritance.
         assert!(!modern.set_pred("oid").contains("'USAGE'"));
         assert!(modern.set_pred("oid").contains("'SET'"));
 
+        // Before 16, every membership is SET ROLE-able: MEMBER is exact (and 'SET' is not a
+        // pg_has_role mode).
         let legacy = Reach {
             version_num: 150004,
         };
@@ -1320,12 +1421,13 @@ mod tests {
     fn predefined_roles_allowlist() {
         assert!(predefined_role_violation("pg_read_all_data").is_none());
         assert!(predefined_role_violation("pg_monitor").is_none());
-        assert!(predefined_role_violation("app_readers").is_none());
+        assert!(predefined_role_violation("app_readers").is_none()); // not a predefined pg_ role
         assert!(predefined_role_violation("pg_write_all_data").is_some());
-        assert!(predefined_role_violation("pg_maintain").is_some());
+        assert!(predefined_role_violation("pg_maintain").is_some()); // REFRESH MATVIEW mutates
         assert!(predefined_role_violation("pg_write_server_files").is_some());
         assert!(predefined_role_violation("pg_execute_server_program").is_some());
 
+        // Unknown future predefined roles fail closed.
         assert!(predefined_role_violation("pg_brand_new_power").is_some());
     }
 }
