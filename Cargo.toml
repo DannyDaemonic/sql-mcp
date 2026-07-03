@@ -39,3 +39,18 @@ hyper = { version = "1.8", default-features = false, features = ["server", "http
 hyper-util = { version = "0.1.19", default-features = false, features = ["tokio"] }
 tower-service = "0.3.3"
 subtle = { version = "2.6", default-features = false }
+
+[dev-dependencies]
+rcgen = "0.14.8"
+# Independent file-format verifier for tests/sqlite.rs (integration tests cannot
+# see [dependencies]). Stays when the backend swaps to turso, where it becomes
+# the canonical-SQLite compatibility proof.
+rusqlite = { version = "0.40.1", features = ["bundled", "limits"] }
+tempfile = "3.23.0"
+testcontainers = "0.27.3"
+# HTTP client for tests/http.rs (localhost only, so no TLS feature needed).
+futures-util = { version = "0.3.31", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+# Extra tokio features used only by the integration tests; feature unification
+# keeps them out of the plain `cargo build` of the binary.
+tokio = { version = "1.52.3", features = ["io-util", "process", "time"] }
