@@ -84,9 +84,16 @@ async fn postgres_live_suite() -> Result<()> {
     test_read_only_matrix(&cfg)
         .await
         .context("test 10: read-only assertion matrix")?;
-    test_kill_reconnect(&cfg, port)
+    test_api_key_reconnect(tmp.path(), port)
+        .await
+        .context("API key reconnect")?;
+    test_oauth_flow(tmp.path(), port, &certs.ca)
+        .await
+        .context("test 10b: OAuth flow against the live database")?;
+    test_kill_reconnect(&cfg)
         .await
         .context("test 11: terminated backend reconnect")?;
+    test_authentication(tmp.path(), port, &certs.ca).await?;
     test_tls(&cfg)
         .await
         .context("test 12: TLS verification matrix")?;
@@ -117,7 +124,13 @@ fn write_ssl_init_script(dir: &Path) -> Result<PathBuf> {
          ssl = on\n\
          ssl_cert_file = '/certs/server-cert.pem'\n\
          ssl_key_file = '/var/lib/postgresql/server-key.pem'\n\
-         EOF\n",
+         EOF\n\
+         cat > \"$PGDATA/pg_hba.oauth\" <<'EOF'\n\
+         host all oauth_trust,+oauth_trust all trust\n\
+         host all oauth_cleartext all password\n\
+         EOF\n\
+         cat \"$PGDATA/pg_hba.conf\" >> \"$PGDATA/pg_hba.oauth\"\n\
+         mv \"$PGDATA/pg_hba.oauth\" \"$PGDATA/pg_hba.conf\"\n",
     )?;
     Ok(path)
 }
@@ -275,6 +288,8 @@ async fn seed(port: u16) -> Result<()> {
         "GRANT attrholder TO setonly_u WITH SET TRUE, INHERIT FALSE",
         // tempdb keeps its implicit default ACL (PUBLIC TEMP) on purpose.
         "CREATE DATABASE tempdb",
+        "CREATE ROLE oauth_trust LOGIN",
+        "CREATE ROLE oauth_cleartext LOGIN PASSWORD 'cleartextpw'",
     ];
     for statement in statements {
         client
@@ -315,8 +330,9 @@ struct Configs {
 
 fn pg_cfg(port: u16, user: &str, password: &str, db: &str, extra: &str) -> String {
     format!(
-        "[database]\ndriver = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"{user}\"\n\
-         password = \"{password}\"\ndatabase = \"{db}\"\n{extra}"
+        "[database]\ndriver = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\n\
+         database = \"{db}\"\n{extra}\
+         [stdio]\nuser = \"{user}\"\npassword = \"{password}\"\n"
     )
 }
 
@@ -431,13 +447,13 @@ fn write_configs(dir: &Path, port: u16, plain_port: u16, certs: &CertPaths) -> R
         tls_ca: write_cfg(
             dir,
             "pg-tls-ca.toml",
-            &format!("{}tls = true\ntls_ca = {:?}\n", root(""), certs.ca),
+            &root(&format!("tls = true\ntls_ca = {:?}\n", certs.ca)),
             0o600,
         )?,
         tls_wrong_ca: write_cfg(
             dir,
             "pg-tls-wrong-ca.toml",
-            &format!("{}tls = true\ntls_ca = {:?}\n", root(""), certs.wrong_ca),
+            &root(&format!("tls = true\ntls_ca = {:?}\n", certs.wrong_ca)),
             0o600,
         )?,
         tls_against_plain: write_cfg(
@@ -801,6 +817,349 @@ async fn test_session_state(cfg: &Configs) -> Result<()> {
     Ok(())
 }
 
+async fn test_api_key_reconnect(dir: &Path, port: u16) -> Result<()> {
+    let key = "test-postgres-api-key-01234567890123456789";
+    let config = write_cfg(
+        dir,
+        "pg-api-key.toml",
+        &format!(
+            "[database]\ndriver = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\ndatabase = \"{DATABASE}\"\n\
+         [http]\nlisten = \"127.0.0.1:0\"\n\
+         [http.api_key.test]\nkey = \"{key}\"\nuser = \"writer\"\npassword = \"wpw\"\n"
+        ),
+        0o600,
+    )?;
+    let mut server = HttpServer::start(&config).await?;
+    let client = no_redirect_client();
+    let session = bearer_mcp_initialize(&client, &server.url, key).await?;
+    for id in 2..=4 {
+        let sql = if id == 3 {
+            "COPY ten_rows FROM STDIN"
+        } else {
+            "SELECT current_user"
+        };
+        let result = bearer_mcp_sql(&client, &server.url, key, &session, id, sql).await?;
+        if id == 3 {
+            ensure!(
+                tool_is_error(&result) && tool_text(&result).contains("discarded"),
+                "{result}"
+            );
+        } else {
+            ensure!(tool_text(&result).contains("[[\"writer\"]]"), "{result}");
+        }
+    }
+    server.stop().await
+}
+
+/// The OAuth flow against a live database: the database is the password
+/// authority (wrong password refused, right one accepted), each session
+/// connects as the signed-in account (`current_user`), and the read-only
+/// checkbox runs the full grant assertion at sign-in - a writable account is
+/// refused with the offending grant named, the SELECT-only account passes.
+async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
+    let admin = root_client(port, DATABASE).await?;
+    let role = "p".repeat(63);
+    let longer_name = format!("{role}_other");
+    admin
+        .batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD 'prefixpw'"))
+        .await?;
+    let store = dir.join("pg-oauth.store.db");
+    let config = write_cfg(
+        dir,
+        "pg-oauth.toml",
+        &format!(
+            "[database]\ndriver = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\n\
+             tls = true\ntls_ca = {ca:?}\n\
+             database = \"{DATABASE}\"\n\
+             [http]\nlisten = \"127.0.0.1:0\"\nmax_sessions = 1\n\
+             [http.oauth]\nissuer = \"http://127.0.0.1:1\"\n\
+             insecure_http_loopback = true\n\
+             store = {store:?}\n\
+             users = [\"ro\", \"writer\", \"oauth_trust\", \"oauth_cleartext\", \"{longer_name}\"]\n"
+        ),
+        0o600,
+    )?;
+    let mut server = HttpServer::start(&config).await?;
+    let client = no_redirect_client();
+    let url = server.url.clone();
+    let client_id = register_oauth_client(&client, &url).await?;
+
+    // PostgreSQL accepts both trust logins and a password for a role
+    // truncated to 63 bytes. Neither authenticates the named OAuth user.
+    for (user, password) in [
+        ("writer", "wrong"),
+        ("oauth_trust", "unused"),
+        (longer_name.as_str(), "prefixpw"),
+    ] {
+        let (csrf, _) = fetch_sign_in_form(&client, &url, &client_id).await?;
+        let response = post_sign_in(&client, &url, &csrf, user, password, false).await?;
+        ensure!(
+            response.status().is_success(),
+            "unexpected sign-in for {user}"
+        );
+        ensure!(response.text().await?.contains("sign-in failed"));
+    }
+
+    // PostgreSQL 16+ reports the built-in cleartext password method for this
+    // session, which supplies the evidence the wire exchange alone lacks.
+    obtain_tokens(
+        &client,
+        &url,
+        &client_id,
+        "oauth_cleartext",
+        "cleartextpw",
+        false,
+    )
+    .await?;
+
+    // Right password: the session connects as that account and can write.
+    let (original_access, refresh) =
+        obtain_tokens(&client, &url, &client_id, "writer", "wpw", false).await?;
+    // A deliberately unreadable credential detects eager decryptions without
+    // exposing a debug counter in the server. Rotation and initialization must
+    // still work. Opening a physical connection must fail closed.
+    let db = rusqlite::Connection::open(&store)?;
+    let encrypted: Vec<u8> = db.query_row(
+        "SELECT cred_ciphertext FROM sessions WHERE username='writer'",
+        [],
+        |r| r.get(0),
+    )?;
+    let corrupt = || {
+        db.execute(
+            "UPDATE sessions SET cred_ciphertext=x'00' WHERE username='writer'",
+            [],
+        )
+    };
+    let restore = || {
+        db.execute(
+            "UPDATE sessions SET cred_ciphertext=?1 WHERE username='writer'",
+            [&encrypted],
+        )
+    };
+    ensure!(corrupt()? == 1);
+    let writer_session = bearer_mcp_initialize(&client, &url, &original_access).await?;
+    let tokens = client
+        .post(format!("{url}/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &client_id),
+            ("refresh_token", &refresh),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    let writer_access = tokens["access_token"]
+        .as_str()
+        .context("rotated token")?
+        .to_owned();
+    let refused = bearer_mcp_sql(
+        &client,
+        &url,
+        &writer_access,
+        &writer_session,
+        9,
+        "SELECT 1",
+    )
+    .await?;
+    ensure!(
+        tool_is_error(&refused) && tool_text(&refused).contains("decrypting session credentials"),
+        "{refused}"
+    );
+    ensure!(restore()? == 1);
+    let who = bearer_mcp_sql(
+        &client,
+        &url,
+        &writer_access,
+        &writer_session,
+        10,
+        "SELECT current_user, pg_backend_pid()",
+    )
+    .await?;
+    ensure!(tool_text(&who).contains("writer"), "{who}");
+    let pid: i32 = tool_payload(&who)?["result_sets"][0]["rows"][0][1]
+        .as_str()
+        .context("writer backend pid")?
+        .parse()?;
+    // The live connection must not need its password a second time.
+    ensure!(corrupt()? == 1);
+    let written = bearer_mcp_sql(
+        &client,
+        &url,
+        &writer_access,
+        &writer_session,
+        11,
+        "INSERT INTO ten_rows VALUES (100)",
+    )
+    .await?;
+    ensure!(!tool_is_error(&written), "writer insert failed: {written}");
+
+    // Losing the writer connection must release the only physical slot
+    // even though the logical MCP session is still open. Both sign-ins
+    // below require that slot for password and grant checks.
+    let lost = bearer_mcp_sql(
+        &client,
+        &url,
+        &writer_access,
+        &writer_session,
+        12,
+        "COPY ten_rows FROM STDIN",
+    )
+    .await?;
+    ensure!(
+        tool_is_error(&lost) && tool_text(&lost).contains("discarded"),
+        "{lost}"
+    );
+
+    // COPY IN waits for client input. Returning the slot without closing
+    // the socket would leave a backend and its locks behind indefinitely.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while admin
+        .query_opt("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&pid])
+        .await?
+        .is_some()
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "discarded COPY backend is still running"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    let refused = bearer_mcp_sql(
+        &client,
+        &url,
+        &writer_access,
+        &writer_session,
+        13,
+        "SELECT 1",
+    )
+    .await?;
+    ensure!(
+        tool_is_error(&refused) && tool_text(&refused).contains("decrypting session credentials"),
+        "{refused}"
+    );
+    ensure!(restore()? == 1);
+
+    // A policy change can put the next connection onto a trust rule.
+    // An existing grant must still require password authentication.
+    admin.batch_execute("GRANT oauth_trust TO writer").await?;
+    let refused = bearer_mcp_sql(
+        &client,
+        &url,
+        &writer_access,
+        &writer_session,
+        14,
+        "SELECT current_user",
+    )
+    .await?;
+    admin
+        .batch_execute("REVOKE oauth_trust FROM writer")
+        .await?;
+    ensure!(
+        tool_is_error(&refused) && tool_text(&refused).contains("did not request password"),
+        "OAuth reconnect accepted trust authentication: {refused}"
+    );
+
+    // A restricted default role does not take away the login's own rights.
+    // Read-only sign-in must still name the writer's disqualifying grant.
+    admin
+        .batch_execute("GRANT ro TO writer; ALTER ROLE writer SET role = 'ro'")
+        .await?;
+    let (csrf, _) = fetch_sign_in_form(&client, &url, &client_id).await?;
+    let response = post_sign_in(&client, &url, &csrf, "writer", "wpw", true).await?;
+    ensure!(response.status().is_success());
+    let page = response.text().await?;
+    ensure!(
+        page.contains("read-only was required"),
+        "expected the read-only refusal: {page}"
+    );
+    ensure!(
+        page.contains("ten_rows"),
+        "the refusal must name the offending grant: {page}"
+    );
+    admin
+        .batch_execute("ALTER ROLE writer RESET role; REVOKE ro FROM writer")
+        .await?;
+
+    // Read-only checked with the SELECT-only account: passes the assertion,
+    // and the database itself still refuses writes from that session.
+    let (ro_access, _) = obtain_tokens(&client, &url, &client_id, "ro", "ropw", true).await?;
+    let ro_session = bearer_mcp_initialize(&client, &url, &ro_access).await?;
+    // On a fresh connection, the login can acquire a grant by assuming a
+    // role that itself inherits it. Neither single mode reaches the grant.
+    admin
+        .batch_execute(
+            "CREATE ROLE intermediate;
+         GRANT writer TO intermediate WITH SET FALSE, INHERIT TRUE;
+         GRANT intermediate TO ro WITH SET TRUE, INHERIT FALSE",
+        )
+        .await?;
+    let changed = bearer_mcp_sql(&client, &url, &ro_access, &ro_session, 19, "SELECT 1").await?;
+    ensure!(
+        tool_is_error(&changed) && tool_text(&changed).contains("read-only"),
+        "{changed}"
+    );
+    admin.batch_execute("REVOKE intermediate FROM ro").await?;
+    let who = bearer_mcp_sql(
+        &client,
+        &url,
+        &ro_access,
+        &ro_session,
+        20,
+        "SELECT current_user, pg_backend_pid()",
+    )
+    .await?;
+    let who = tool_payload(&who)?;
+    let row = &who["result_sets"][0]["rows"][0];
+    ensure!(row[0] == "ro", "{who}");
+    let idle_pid: i32 = row[1].as_str().context("reader backend pid")?.parse()?;
+    let denied = bearer_mcp_sql(
+        &client,
+        &url,
+        &ro_access,
+        &ro_session,
+        21,
+        "INSERT INTO ten_rows VALUES (1)",
+    )
+    .await?;
+    ensure!(
+        tool_is_error(&denied) && tool_text(&denied).contains("permission denied"),
+        "ro session write not refused: {denied}"
+    );
+
+    // No SQL is sent to the old session between remote disconnect and
+    // sign-in. The pool can reclaim this slot without evicting a live user.
+    let terminated: bool = admin
+        .query_one("SELECT pg_terminate_backend($1, 5000)", &[&idle_pid])
+        .await?
+        .get(0);
+    ensure!(terminated);
+    obtain_tokens(&client, &url, &client_id, "writer", "wpw", false)
+        .await
+        .context("sign-in after losing an idle backend")?;
+    let lost = bearer_mcp_sql(&client, &url, &ro_access, &ro_session, 22, "SELECT 1").await?;
+    ensure!(
+        tool_is_error(&lost)
+            && tool_text(&lost).contains("state was lost")
+            && tool_text(&lost).contains("not executed"),
+        "{lost}"
+    );
+    let next = bearer_mcp_sql(
+        &client,
+        &url,
+        &ro_access,
+        &ro_session,
+        23,
+        "SELECT current_user",
+    )
+    .await?;
+    ensure!(tool_text(&next).contains("[[\"ro\"]]"), "{next}");
+
+    server.stop().await
+}
+
 async fn test_read_only_matrix(cfg: &Configs) -> Result<()> {
     // (a) The locked-down role passes, the connection works, writes are
     // refused by the server itself.
@@ -950,38 +1309,17 @@ async fn test_read_only_matrix(cfg: &Configs) -> Result<()> {
     Ok(())
 }
 
-async fn test_kill_reconnect(cfg: &Configs, port: u16) -> Result<()> {
+async fn test_kill_reconnect(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
-    let payload = tool_payload(&mcp.call("SELECT pg_backend_pid()").await?)?;
-    let backend_pid = payload["result_sets"][0]["rows"][0][0]
-        .as_str()
-        .context("backend pid")?
-        .to_string();
-
-    let admin = root_client(port, DATABASE).await?;
-    admin
-        .simple_query(&format!("SELECT pg_terminate_backend({backend_pid})"))
-        .await
-        .context("terminate backend")?;
-
-    // The next call must *announce* the lost session (never silently retry
-    // or reconnect); the call after that runs on a fresh connection.
-    let mut informed = false;
-    for _ in 0..20 {
-        let response = mcp.call("SELECT 1").await?;
-        if tool_is_error(&response) {
-            let text = tool_text(&response);
-            ensure!(
-                text.contains("re-established on the next call"),
-                "unexpected error after kill: {text}"
-            );
-            informed = true;
-            break;
-        }
-        // The server may not have delivered the termination yet.
-        sleep(Duration::from_millis(100)).await;
-    }
-    ensure!(informed, "connection loss was never surfaced");
+    // Terminate this test connection during a batch. The server can send
+    // FATAL before the driver sees EOF, even after returning a result set.
+    let response = mcp
+        .call("SELECT 1; SELECT pg_terminate_backend(pg_backend_pid()); SELECT pg_sleep(2)")
+        .await?;
+    ensure!(
+        tool_is_error(&response) && tool_text(&response).contains("state was lost"),
+        "connection loss was not surfaced: {response}"
+    );
 
     let payload = tool_payload(&mcp.call("SELECT 6 * 7 AS answer").await?)?;
     ensure_eq_json(
@@ -990,6 +1328,59 @@ async fn test_kill_reconnect(cfg: &Configs, port: u16) -> Result<()> {
         "fresh connection works",
     )?;
     mcp.close().await?;
+    Ok(())
+}
+
+async fn test_authentication(dir: &Path, port: u16, ca: &Path) -> Result<()> {
+    // Ordinary SCRAM works without TLS or channel binding.
+    let plain = write_cfg(
+        dir,
+        "scram.toml",
+        &pg_cfg(port, "writer", "wpw", DATABASE, "require_scram = true\n"),
+        0o600,
+    )?;
+    let log = McpSession::start(&plain).await?.close().await?;
+    ensure!(!log.contains("requested cleartext"));
+
+    let tls = format!("tls = true\ntls_ca = {ca:?}\n");
+    let config = |options: &str| {
+        write_cfg(
+            dir,
+            "password.toml",
+            &pg_cfg(port, "oauth_cleartext", "cleartextpw", DATABASE, options),
+            0o600,
+        )
+    };
+    // TLS still permits PostgreSQL to request a password. Warn once even
+    // when COPY forces the next call to reconnect.
+    let mut mcp = McpSession::start(&config(&tls)?).await?;
+    let response = mcp.call("COPY (SELECT 1) TO STDOUT").await?;
+    ensure!(tool_is_error(&response) && tool_text(&response).contains("discarded"));
+    tool_payload(&mcp.call("SELECT 1").await?)?;
+    let log = mcp.close().await?;
+    ensure!(
+        log.matches("requested cleartext password authentication")
+            .count()
+            == 1
+    );
+    ensure!(log.contains("SCRAM-SHA-256") && !log.contains("cleartextpw"));
+    ensure_refused(
+        startup_with_config(&config(&format!("{tls}require_scram = true\n"))?, &[], &[]).await?,
+        &["require_scram"],
+    )?;
+
+    let strict = format!("{tls}require_channel_binding = true\n");
+    let bound = write_cfg(
+        dir,
+        "bound.toml",
+        &pg_cfg(port, "writer", "wpw", DATABASE, &strict),
+        0o600,
+    )?;
+    McpSession::start(&bound).await?.close().await?;
+    ensure_refused(
+        startup_with_config(&config(&strict)?, &[], &[]).await?,
+        &["server did not use channel binding"],
+    )?;
     Ok(())
 }
 

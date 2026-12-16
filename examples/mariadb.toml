@@ -1,6 +1,11 @@
 # sql-mcp configuration: MariaDB / MySQL.
 # Copy to sql-mcp.toml and `chmod 600` it: sql-mcp refuses to start if this
-# file is group- or world-readable, because it contains a password.
+# file is group- or world-readable, because it contains credentials.
+#
+# [database] describes the SERVER. Credentials belong to principals, each in
+# its own section: [stdio] for a local agent, one [http.api_key.<name>] per
+# remote agent, or the OAuth sign-in page (where the user types their own).
+# Exactly one transport section ([stdio] or [http]) must be present.
 
 # "mariadb" and "mysql" share an implementation; pick the matching name.
 [database]
@@ -10,16 +15,14 @@ host = "127.0.0.1"
 # Optional; defaults to the backend's well-known port (3306 for mysql/mariadb).
 port = 3306
 
-user = "readonly"
-password = "change-me"
-
 # Optional default schema.
 database = "app"
 
-# Optional. When true, sql-mcp refuses to start unless this account is provably
-# incapable of mutation (verified via SHOW GRANTS). Can also be set with the
-# --read-only flag or SQL_MCP_MODE=ro. Read-only only ever tightens: any of the
-# three turning it on wins.
+# Optional read-only FLOOR. When true, sql-mcp refuses to serve any account
+# that is not provably incapable of mutation (verified via SHOW GRANTS).
+# Can also be set with the --read-only flag or SQL_MCP_MODE=ro. Read-only only
+# ever tightens: the floor applies to every principal, and each principal can
+# add its own read_only = true on top.
 # read_only = true
 
 # Optional output caps (0 disables one). Capped result sets carry
@@ -45,17 +48,74 @@ database = "app"
 # Dangerous; only for a self-signed server on a trusted link.
 # tls_insecure = false
 
-# Serve MCP over streamable HTTP instead of stdio (for remote agents). HTTP
-# always requires a bearer token; there is no localhost exemption, since local
-# no-auth use is what stdio is for. Generate tokens with: openssl rand -hex 32.
-# Use tokens to give each agent its own revocable token. Bind beyond loopback
-# only behind TLS (reverse proxy) or a private network.
+# Serve a local agent over stdin/stdout, connecting as this account. Use a
+# dedicated least-privilege account (see the README's provisioning recipe),
+# never one shared with an application.
+[stdio]
+user = "readonly"
+password = "change-me"
+# read_only = true   # optional; tightens the [database] floor for this principal
+
+# --- OR serve remote agents over streamable HTTP (remove [stdio] above) ---
+#
+# HTTP always requires authentication; there is no localhost exemption, since
+# local no-auth use is what stdio is for. Two methods, combinable:
+#
+# Named api keys: each key is one agent, with its own revocable key, its own
+# database account, and optionally its own read_only. Generate keys with:
+# openssl rand -hex 32.
 # [http]
 # listen = "127.0.0.1:8650"
-# token = "change-me-to-a-long-random-token"
-# tokens = ["<token-for-agent-a>", "<token-for-agent-b>"]
+# trusted_proxy_headers = true # only with a trusted loopback proxy
 # max_sessions = 16
 # session_idle_timeout and eviction_grace cannot both be 0, or idle sessions
 # would never free their connection slot (startup error if both are 0).
 # session_idle_timeout = 28800  # 0 = unlimited
 # eviction_grace = 300          # 0 disables pressure eviction
+#
+# [http.api_key]
+# header = "X-Api-Key"          # optional; default Authorization: Bearer <key>
+#
+# [http.api_key.claude]
+# key = "change-me-to-a-long-random-key"
+# user = "sql_mcp_ro"
+# password = "..."
+# read_only = true
+#
+# OAuth: MCP clients connect with no shared secret; users sign in on a page
+# sql-mcp hosts, with their own DATABASE credentials, validated by the
+# database itself. The issuer must be https (TLS-terminating proxy in front)
+# unless insecure_http_loopback = true for local development. `users` is the
+# whitelist of account names allowed to attempt sign-in; make each one a
+# purpose-made least-privilege account, especially for AI agents.
+# Set database tls = true for OAuth passwords longer than 85 UTF-8 bytes.
+# [http.oauth]
+# issuer = "https://db-mcp.example.com"
+# insecure_http_loopback = true # dev only; issuer host and listen must be loopback
+# store = "/var/lib/sql-mcp/oauth-state.db"
+# users = ["alice", "bob"]
+# access_token_ttl = 3600       # seconds, default 1 hour
+# refresh_token_ttl = 2592000   # seconds, default 30 days
+# session_lifetime = 0          # seconds; 0 (default) lets a client refresh
+#                               # indefinitely. Set it to cap how long one
+#                               # sign-in can be kept alive, e.g. 2592000.
+# require_resource = false      # RFC 8707: a `resource` naming another server is
+#                               # always refused; this also requires clients to
+#                               # send one at all.
+#
+# max_sign_ins = 1000           # live sign-ins in total
+# max_sign_ins_per_user = 10    # per account; oldest sign-in or rotation retires first
+#
+# [http.oauth.limits]           # abuse ceilings; all optional
+# clients = 100                 # registered clients (registration is open)
+# pending_ttl = 600             # seconds a sign-in form stays valid
+# sign_in_failures = 5          # per account, per 5 minutes
+# sign_in_per_peer = 20         # per minute
+# sign_in_global = 240
+# register_per_peer = 20
+# register_global = 240
+# authorize_per_peer = 300
+# authorize_global = 1200
+# token_per_peer = 120
+# token_global = 1200
+# password_hashes = 4           # concurrent argon2 verifications

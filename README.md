@@ -1,82 +1,94 @@
 # sql-mcp
 
-A deliberately tiny [MCP](https://modelcontextprotocol.io) server that exposes
-**one** tool to your SQL database:
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
+
+A secure [MCP](https://modelcontextprotocol.io) server for **MySQL, MariaDB,
+PostgreSQL and SQLite**. Agents use **one tool** to explore schemas and run
+queries.
 
 ```
 sql_exec(sql) -> { result_sets: [ {columns, rows} | {rows_affected, last_insert_id} ] }
 ```
 
-That's the whole surface. No table-listing or schema-describing helper tools and
-no embedded models, because SQL already does all of that (`SHOW TABLES`,
-`DESCRIBE t`, `sqlite_master`, `information_schema`). Credentials live in one
-`0600` file, **never** in environment variables. The release binary is ~6 MB
-(TLS, a complete SQLite engine, the MySQL and PostgreSQL drivers, and the HTTP
-transport all included); the Docker image is that binary on `scratch`.
+## Why another MCP server?
 
-Backends today: **MySQL**, **MariaDB**, **PostgreSQL**, and **SQLite**. MSSQL is
-planned behind the same one-tool interface.
+**A stolen OAuth database alone reveals no passwords or usable tokens.**
+At each [OAuth sign-in](#oauth-sign-in), sql-mcp encrypts the database
+credentials with a fresh key. Unlocking it requires the client's access
+or refresh token. The [OAuth store](docs/http.md#what-the-oauth-store-contains)
+holds usernames and token hashes. There's no master key in or beside it.
+
+**sql-mcp limits where credentials appear.** It never reads passwords or API
+keys from command-line arguments or environment variables. It wipes its own
+secret buffers when it releases them. A compromise of the running server can
+still expose [credentials in memory](docs/http.md#credentials-in-memory).
+
+**[Read-only mode](#read-only-mode) checks permissions.** sql-mcp rejects
+accounts with disallowed grants on each new connection. For SQLite, it
+opens the file read-only.
+
+**Safe Rust by construction.** The compiler [forbids unsafe Rust](Cargo.toml#L8-L9)
+in sql-mcp's own code on every platform. Dependencies can still use `unsafe`.
+
+**The model already speaks SQL.** *[Why waste context on 40+ tool, when one tool
+do trick](https://www.youtube.com/watch?v=_K-L9uhsBLM&t=60s)?*
+With `sql_exec`, the model can list tables, inspect
+schemas and query data using the SQL it already knows.
+
+All four backends, TLS, stdio and HTTP fit in a **6.9 MB Docker image** (linux/amd64).
 
 ## Try it in 30 seconds (SQLite)
 
-The SQLite engine is compiled into the binary: no server, no install, no
-third-party service. Point at a file and go:
+With `sql-mcp` on your path ([build instructions](#build)), run this in an
+empty directory. SQLite is built in.
 
 ```sh
-printf '[database]\ndriver = "sqlite"\npath = "./app.db"\ncreate = true\n' > sql-mcp.toml
+printf '[database]\ndriver = "sqlite"\npath = "./app.db"\ncreate = true\n[stdio]\n' > sql-mcp.toml
 chmod 600 sql-mcp.toml
 sql-mcp
 ```
 
-Use `path = ":memory:"` for a throwaway scratch database (no `create` needed).
-Without `create = true`, a missing file is a startup error, so a typo'd path can
-never silently become an empty database. See
-[`examples/sqlite.toml`](examples/sqlite.toml) for all the options.
+For a throwaway database, set `path = ":memory:"` and remove `create = true`.
+For file paths, omitting `create` requires an existing file.
 
 ## Configure
 
-Annotated example configs live in [`examples/`](examples/), one per backend:
-
-- [`examples/mariadb.toml`](examples/mariadb.toml): MariaDB / MySQL (host,
-  credentials, TLS)
-- [`examples/postgres.toml`](examples/postgres.toml): PostgreSQL (host,
-  credentials, TLS, the text-values and transaction notes)
-- [`examples/sqlite.toml`](examples/sqlite.toml): SQLite (file path, `create`,
-  `:memory:`)
-
-Copy the one for your backend and lock it down:
+Copy an annotated example for [MySQL or MariaDB](examples/mariadb.toml),
+[PostgreSQL](examples/postgres.toml) or [SQLite](examples/sqlite.toml).
 
 ```sh
-cp examples/mariadb.toml sql-mcp.toml   # or examples/sqlite.toml
-chmod 600 sql-mcp.toml          # required: sql-mcp refuses a group/world-readable config
+cp examples/mariadb.toml sql-mcp.toml
+chmod 600 sql-mcp.toml
 $EDITOR sql-mcp.toml
 ```
 
+Choose exactly one transport, `[stdio]` for a local client or
+`[http]` for [remote access](#remote-use-http). Keep the database target
+in `[database]` and put the login under the transport that uses it.
+SQLite has no database accounts, so its `[stdio]` table can be empty.
+
 ```toml
 [database]
-driver   = "mariadb"   # or "mysql"
-host     = "127.0.0.1"
-port     = 3306         # optional; defaults to the backend's well-known port
-user     = "readonly"
+driver = "mariadb"
+host = "127.0.0.1"
+database = "app"
+
+[stdio]
+user = "sql_mcp"
 password = "..."
-database = "app"        # optional default schema
-# read_only = true            # optional; see below
-# max_rows = 1000             # optional rows-per-result-set cap (default 1000, 0 = off)
-# max_cell_bytes = 16384      # optional per-value byte cap (default 16 KiB, 0 = off)
-# max_response_bytes = 262144 # optional whole-response byte cap (default 256 KiB, 0 = off)
-# tls = true                  # optional; see TLS below
 ```
 
-Misconfiguration is an **error, not a warning**. Contradictory TLS settings
-(e.g. `tls_insecure = true` with `tls = false`), an unrecognized `SQL_MCP_MODE`
-value, an unknown flag, or an unknown config key (typos like `read_onyl` get a
-"did you mean" hint) all refuse startup. A security tool must never run with
-settings the operator merely *believes* are in effect. The old flat config
-format is rejected with a migration hint: database settings must live under
-`[database]`, with optional remote transport settings under `[http]`.
+**Protect the config file.** It stores API keys and any database passwords
+for stdio or API key connections in plain text. On Unix, sql-mcp rejects
+configs accessible to the group or other users.
 
-The config file is found via `--config <path>`, else `$SQL_MCP_CONFIG`, else
-`./sql-mcp.toml`.
+After sign-in or startup validation, HTTP sessions decrypt database passwords
+only to open a connection. Stdio retains one password for reconnects, and
+database drivers can keep their own copies.
+
+Unknown keys, flags and contradictory settings also stop startup.
+When upgrading, move `user` and `password` out of `[database]` and replace
+`[http]`'s old `token` or `tokens` with named API keys.
 
 ## Run
 
@@ -84,13 +96,9 @@ The config file is found via `--config <path>`, else `$SQL_MCP_CONFIG`, else
 sql-mcp --config /path/to/sql-mcp.toml
 ```
 
-| Flag | Description |
-| --- | --- |
-| `-c`, `--config <path>` | Config file path (default `./sql-mcp.toml` or `$SQL_MCP_CONFIG`). On Unix it must be mode `0600`. |
-| `--read-only`, `--ro` | Refuse to start unless the DB account is provably incapable of mutation. Also via `SQL_MCP_MODE=ro` or `read_only = true` in the config. |
-| `-h`, `--help` | Show help. |
-
-It speaks MCP over stdio. Point your client at it, e.g.:
+Config lookup order is `--config` (`-c`), `$SQL_MCP_CONFIG`, then
+`./sql-mcp.toml`. Run `sql-mcp --help` for all flags. For stdio, configure
+your MCP client to launch the server. Logs go to stderr.
 
 ```json
 {
@@ -100,31 +108,24 @@ It speaks MCP over stdio. Point your client at it, e.g.:
 }
 ```
 
-All logging goes to stderr; stdout is the protocol channel.
-
 ## Remote use (HTTP)
 
-Add an `[http]` table and sql-mcp serves MCP over streamable HTTP instead of
-stdio:
+Replace `[stdio]` with `[http]`. Streamable HTTP always requires authentication,
+even on loopback. Use named API keys, [OAuth](#oauth-sign-in) or both.
+Protect remote traffic with HTTPS or a private tunnel.
 
 ```toml
 [http]
 listen = "127.0.0.1:8650"
-token  = "<openssl rand -hex 32>"
-# or, one per agent so each can be revoked independently:
-# tokens = ["<token-for-claude>", "<token-for-ci>"]
 
-# max_sessions = 16            # physical database sessions
-# session_idle_timeout = 28800 # MCP inactivity, seconds; 0 = unlimited
-# eviction_grace = 300         # idle seconds before pressure eviction; 0 = disabled
+[http.api_key.ci]
+key = "<replace with the output of openssl rand -hex 32>"
+user = "sql_mcp"
+password = "..."
+read_only = true
 ```
 
-`session_idle_timeout` and `eviction_grace` cannot both be `0`. With neither
-reclaim mechanism active, idle sessions would hold their connection slots
-forever and lock out new ones once `max_sessions` is full, so that combination
-is a startup error; leave at least one nonzero.
-
-Point an MCP client at it with an `Authorization` header:
+Give each agent its own key. Omit `user` and `password` for SQLite.
 
 ```json
 {
@@ -132,352 +133,136 @@ Point an MCP client at it with an `Authorization` header:
     "sql": {
       "type": "http",
       "url": "http://127.0.0.1:8650/",
-      "headers": { "Authorization": "Bearer <token>" }
+      "headers": { "Authorization": "Bearer <key>" }
     }
   }
 }
 ```
 
-**HTTP always requires the bearer token; there is no localhost exemption.** A
-no-auth local port would hand every local user the database access the `0600`
-config file exists to protect, a reverse proxy in front would make every request
-look local, and DNS-rebinded browser JavaScript can reach `127.0.0.1`. Local
-no-auth use is what stdio is for. Tokens are compared in constant time, live in
-the locked-down config like every other credential, and must be at least 16
-characters (`openssl rand -hex 32` is the suggested shape). An `[http]` table
-without a token is a startup error.
+See the [HTTP guide](docs/http.md) for proxy headers, connection limits,
+idle timeouts and eviction.
 
-The token travels in cleartext over plain HTTP, so bind beyond loopback only
-behind a TLS-terminating reverse proxy or inside a private network
-(WireGuard/Tailscale).
+## OAuth sign-in
 
-Each MCP initialize gets an isolated, persistent database session: `USE`, `SET`,
-transactions, and temporary tables carry across that client's calls but are not
-visible to another MCP session, even when both use the same bearer token.
-Connections open lazily on first `sql_exec`.
+Keep `[http]` and add the following section. Use your public HTTPS root URL
+as the issuer and terminate TLS at a reverse proxy. Point an OAuth-capable
+MCP client at that URL without an API key.
 
-HTTP sessions expire after eight hours without MCP activity by default. Any MCP
-request resets that timer; TCP and SSE keepalives do not. A query running for
-the entire timeout can be terminated with its session, so do not configure a
-timeout shorter than the longest query you intend to permit. `0` disables the
-timeout (matching stdio's unlimited sql-mcp lifetime), subject to the
-both-nonzero rule above.
+```toml
+[http.oauth]
+issuer = "https://db-mcp.example.com"
+store = "/var/lib/sql-mcp/oauth-state.db"
+users = ["alice", "bob"]
+```
 
-A session can retain an open transaction or session lock until it expires.
-Database-side timeouts remain independent: MySQL/MariaDB's default
-`wait_timeout`, for example, can close the database connection even while MCP
-ping traffic keeps the logical session alive. Increase both policies if
-connection-local state must survive longer than eight hours.
+Users sign in through a browser. PostgreSQL, MySQL and MariaDB verify each
+user's password directly and run queries with that user's privileges.
+For SQLite, replace the `users` array with
+[user tables](docs/http.md#database-authentication) and generate password
+hashes with `sql-mcp hash-password`.
 
-At most 16 HTTP database sessions are connected by default. When full, the
-least-recently-used non-executing connection idle for at least five minutes is
-evicted. Its next call reports that session state was lost without executing the
-submitted SQL, and a later call reconnects. If no connection is eligible, the
-new call receives a capacity error and can retry later.
+Keep the [OAuth store](docs/http.md#store-identity-and-restarts) in a directory
+you control. On Unix, use mode `0600` for the file. Stop sql-mcp before
+replacing a SQLite database file.
 
-One sql-mcp instance still serves **one database**. Serving two databases means
-two instances (two ports or two containers), which is also the security boundary
-you want: each gets its own tokens, read-only mode, and caps.
+By default, clients can keep refreshing indefinitely. Set `session_lifetime`
+in seconds to cap the time since sign-in. See
+[expiry and revocation](docs/http.md#expiry-and-revocation) before removing users.
 
 ## Read-only mode
 
-Enable with `--read-only`, `SQL_MCP_MODE=ro`, or `read_only = true` in the
-config (any one wins; read-only only ever tightens).
+Set `read_only = true` under `[database]`, pass `--read-only` (`--ro`) or set
+`SQL_MCP_MODE=ro` to require it for everyone. You can also require it under
+`[stdio]`, a named API key or a SQLite OAuth user. Users can request it at
+sign-in. None of these settings can relax a server-wide requirement.
 
-**What it is:** an *assertion about the connecting account*, not a query filter.
-sql-mcp never inspects or rewrites your SQL. In read-only mode it refuses to
-start unless the account is provably incapable of mutating **persistent state**:
-data, schema, and privileges. The boundaries of that promise, the things no
-privilege system can gate, are collected in
-[Caveats and compromises](#caveats-and-compromises).
-
-**Why it works this way:** for MySQL/MariaDB there is no reliable per-connection
-read-only switch, because the input *is* SQL. Any session flag
-(`SET SESSION TRANSACTION READ ONLY`) can be turned off by the very statement
-about to run. The only real gate is an account that lacks write privileges, so
-at startup sql-mcp runs `SHOW GRANTS` and verifies every granted privilege is in
-a small read-only allowlist:
-
-```
-SELECT, SHOW VIEW, USAGE
-```
-
-Anything else (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `FILE`,
-`PROCESS`, `SUPER`, `GRANT OPTION`, `ALL PRIVILEGES`, and so on) makes it refuse
-to start, naming the offending grant. It is an **allowlist**, so a future server
-version adding a new writable privilege can't silently slip through. Role grants
-(which `SHOW GRANTS` doesn't expand) are also treated as unverifiable and
-rejected; grant the account `SELECT` directly instead.
-
-For **PostgreSQL**, the assertion takes the same account-inspection path, but it
-is necessarily wider than `SHOW GRANTS`, because PostgreSQL hides write
-capability in more places. At startup sql-mcp inspects the catalogs and refuses
-unless *all* of these come back clean. Every refusal names the finding and the
-exact `REVOKE`/`ALTER` that fixes it:
-
-- **Role attributes** (`SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`,
-  `BYPASSRLS`) on the account *and on every role it can assume with `SET ROLE`*.
-  Attributes are never inherited, so an inherit-only membership in an
-  attribute-bearing role doesn't count, and an inert membership
-  (`WITH SET FALSE, INHERIT FALSE` on PostgreSQL 16+) confers nothing at all.
-  Ordinary grants flow through both `INHERIT` and `SET ROLE` and are checked
-  accordingly.
-- **Object ownership, across every owned object class.** An owner has full
-  rights with no ACL entry to see, so the account (and reachable roles) must own
-  nothing: no tables, sequences, views, schemas, databases, functions, large
-  objects, types/domains, operators, collations, conversions, text-search
-  objects, foreign-data wrappers, foreign servers, languages, tablespaces,
-  extensions, publications, subscriptions, event triggers, or statistics
-  objects.
-- **Relation, column, and large-object ACLs.** `SELECT` is the only allowed
-  privilege. On sequences even `USAGE` disqualifies, because it permits
-  `nextval()`, which mutates persistent state.
-- **Type, language, FDW, foreign-server, and tablespace ACLs.** `USAGE` on a
-  type or language is passive and allowed; `USAGE` on a foreign-data wrapper or
-  foreign server is not (it permits `CREATE SERVER` / `CREATE USER MAPPING`,
-  both catalog mutation), and `CREATE` on a tablespace disqualifies.
-- **Schema ACLs.** `USAGE` only; `CREATE` on any schema is the gateway to DDL.
-- **The database ACL.** `CONNECT` only: no `CREATE`, no `TEMP`. A stock database
-  grants `PUBLIC` the `TEMP` privilege implicitly, so qualifying requires a
-  one-time `REVOKE TEMP ON DATABASE <db> FROM PUBLIC;` (the refusal message says
-  exactly this). Temp tables are revocable in PostgreSQL, so unlike SQLite they
-  get no carve-out.
-- **Parameter ACLs** (PostgreSQL 15+). `GRANT ALTER SYSTEM ON PARAMETER` writes
-  persistent server configuration (`postgresql.auto.conf`) and disqualifies; the
-  session-local `GRANT SET` form is allowed.
-- **Default ACLs** (standing rules granting privileges on *future* objects) and
-  **predefined-role memberships.** `pg_read_all_data`, `pg_monitor`, and friends
-  are fine; `pg_write_all_data`, `pg_maintain`, the file-access roles, or any
-  unrecognized `pg_*` role disqualify, because predefined-role powers never
-  appear in any ACL.
-- **Grant and admin options.** Any privilege held `WITH GRANT OPTION` and any
-  role membership held `WITH ADMIN OPTION` disqualify, no matter how harmless the
-  underlying privilege or role: being able to hand access onward is privilege
-  mutation.
-
-A hot-standby connection is deliberately *not* treated as connection-level
-enforcement, because a standby can be promoted mid-session, at which point
-writes become possible.
-
-For **SQLite**, read-only is enforced *below* the SQL layer instead. There is no
-account inspection, because there are no accounts: the file is opened with
-`SQLITE_OPEN_READONLY` **and** the attached-database limit is set to 0, so a
-query can't `ATTACH` a second, writable file (URI filename processing is also
-disabled, so `file:...?mode=rwc` strings are inert).
+Network accounts with disallowed grants fail validation at startup, OAuth
+sign-in or when opening a connection. SQLite opens the file read-only.
+This requires an existing file. Only writable accounts can create one.
+Read-only users can still take locks, run expensive queries or call functions
+with side effects. Review the [backend-specific limits](docs/read-only.md).
 
 ### Provisioning a dedicated read-only account
 
-Use an account that exists *only* for sql-mcp, never one shared with an
-application. The assertion examines everything the account can reach, so the
-less it has, the easier it qualifies, and the less an extracted credential is
-worth.
-
-MySQL / MariaDB:
+Give the agent only the access it needs. For MySQL or MariaDB, grant
+privileges directly to the account.
 
 ```sql
 CREATE USER 'sql_mcp'@'%' IDENTIFIED BY '<long random password>';
 GRANT SELECT, SHOW VIEW ON app.* TO 'sql_mcp'@'%';
 ```
 
-PostgreSQL (run while connected to the target database):
+For PostgreSQL, connect to `app` first. Review the impact on other users
+before revoking privileges from `PUBLIC`.
 
 ```sql
 CREATE ROLE sql_mcp LOGIN PASSWORD '<long random password>';
--- The implicit default ACL grants PUBLIC the TEMP privilege; read-only mode
--- requires it revoked (one-time, per database):
 REVOKE TEMPORARY, CREATE ON DATABASE app FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;   -- PostgreSQL 14 and older
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO sql_mcp;
--- Cover tables created later (run as the role that creates them):
+-- Run as the role that creates future tables:
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO sql_mcp;
 ```
 
-Then start sql-mcp with `read_only = true`. It verifies the result, and any
-leftover capability is refused, naming the exact `REVOKE`/`ALTER` that fixes it.
-
-## Caveats and compromises
-
-The honest limits, collected in one place. Each is either something no client
-can enforce, or a deliberate trade documented instead of hidden.
-
-**All backends**
-
-- Read-only is **asserted at startup**. Grants changed while sql-mcp is running
-  aren't re-checked until restart.
-- No privilege system gates *resource* side effects: any account can burn CPU
-  with an expensive query. That's a server-side limit (`max_execution_time`,
-  `statement_timeout`), not something a client can promise.
-
-**MySQL / MariaDB**
-
-- `GET_LOCK()` and `SLEEP()` require no privilege at all: a SELECT-only account
-  can still take server-wide advisory locks that collide with your
-  applications'.
-- Role grants are rejected as unverifiable in read-only mode (`SHOW GRANTS`
-  doesn't expand them); grant the account `SELECT` directly instead.
-- Any account can change **its own password** (`SET PASSWORD` for yourself needs
-  no grant), which no allowlist can exclude. The effect is staling the
-  credential in sql-mcp's config, and, if the database port is reachable
-  directly, a login that bypasses sql-mcp's output caps with the same read-only
-  privileges.
-- No "verify-ca" TLS mode (chain check without the hostname check): the upstream
-  mysql_async flag for it can never take effect, so sql-mcp doesn't offer a
-  security knob that doesn't work. See [TLS](#tls).
-
-**SQLite**
-
-- A read-only connection can still `CREATE TEMP TABLE`: the temp database is
-  session-private and separate from the file, and SQLite has no way to revoke it
-  below the SQL layer. Persistent state stays untouched.
-- The engine is `rusqlite` (canonical SQLite, statically compiled), a deliberate
-  placeholder until a pure-Rust engine can meet the read-only enforcement bar.
-  The file format is plain SQLite either way.
-
-**PostgreSQL**
-
-- **Values arrive as text** (`"42"`, not `42`): multi-statement support requires
-  the simple-query protocol, which carries no type information on the wire. The
-  server renders every type canonically (`numeric` keeps its exact scale,
-  `bytea` arrives as `\x...` hex), and the tool description tells the model to
-  cast or parse as needed. `last_insert_id` is never set; use
-  `INSERT ... RETURNING`.
-- **One call is one transaction:** if any statement in a call fails, the whole
-  call's effects are rolled back, and the in-band error says so. Explicit
-  `BEGIN`/`COMMIT` in the SQL overrides this. A bare `BEGIN` leaves the session
-  inside a transaction until a later call commits or rolls back, and if a
-  statement fails inside it, the session stays *aborted*: every later call errors
-  with `current transaction is aborted` until one runs `ROLLBACK` (each error
-  says exactly that; sql-mcp never rolls back on its own, which would destroy
-  `ROLLBACK TO <savepoint>` recovery).
-- `COPY ... FROM STDIN` / `TO STDOUT` are not supported: the transport has no
-  copy channel, and the attempt costs the connection (it is dropped with an
-  error saying so and re-established on the next call). The tool description
-  steers the model to `INSERT`/`SELECT` instead.
-- `pg_advisory_lock()` requires no privilege, the `GET_LOCK()` analog.
-- Prepared transactions: if the server enables them
-  (`max_prepared_transactions > 0`; the default is `0`, off), any connected role
-  can `PREPARE TRANSACTION`, parking a transaction (including the locks it holds)
-  that survives disconnect until the same role or a superuser runs
-  `COMMIT`/`ROLLBACK PREPARED`. No per-role privilege gates it. A SELECT-only
-  role still can't write through one, but it can pin locks and resources; leave
-  the parameter at `0` unless you need two-phase commit.
-- The privilege promise is precisely **no escalation**, not zero catalog writes:
-  a handful of self-mutations need no grant and cannot be revoked. A role can
-  always change **its own password** (`ALTER ROLE CURRENT_USER PASSWORD ...`,
-  staling the credential in sql-mcp's config, and permitting a direct login that
-  bypasses sql-mcp's output caps if the server port is reachable), set **its own
-  per-role session defaults** (`ALTER ROLE CURRENT_USER SET ...`), and
-  `ALTER DEFAULT PRIVILEGES` for objects it would create (inert under the checks
-  above, since a qualifying account can't `CREATE` anything for the rule to ever
-  apply to); on PostgreSQL 15 and older it can also grant membership *in itself*
-  to another existing role. None of these extend what can be read or written
-  beyond what was already granted. One more reason the account should be
-  [dedicated to sql-mcp](#provisioning-a-dedicated-read-only-account).
-- `EXECUTE` is granted to `PUBLIC` by default on every function, so the
-  read-only check cannot require zero `EXECUTE`, which means a `SECURITY DEFINER`
-  function can write with its *owner's* privileges. Auditing those functions is
-  the database owner's job; sql-mcp doesn't pretend the grant check covers them.
-  `dblink`/`postgres_fdw` functions (if those extensions are installed) are a
-  concrete instance: `dblink_exec()` opens a fresh server-side connection that
-  can write through whatever credentials or permissive `pg_hba.conf` it reaches.
-  Operators who care can `REVOKE EXECUTE` on them, like the `lo_*` functions.
-- Large objects: `lo_create()`/`lo_from_bytea()` persist data with no revocable
-  privilege gating *creation* (they ride the `EXECUTE` carve-out). Operators who
-  care can `REVOKE EXECUTE` on the `lo_*` functions.
-- The `CREATE`/`TEMP` database check covers the **current database only**: SQL
-  through this connection can't reach another database, and demanding a
-  cluster-wide revoke would refuse virtually every stock cluster.
-
 ## TLS
 
-TLS is compiled in (rustls plus the `ring` provider, no OpenSSL, so the
-static/scratch build is unaffected). `ring` is deliberately chosen over
-`aws-lc-rs`, which produced a ~50% larger binary in testing. TLS is **off by
-default**, since forcing it would break localhost and self-signed setups. Enable
-per connection:
+Database TLS is independent of HTTPS and **off by default**. Under
+`[database]`, set `tls = true` to verify the server against built-in roots.
+Set `tls_ca` to a PEM bundle to replace those roots. The certificate's subject
+alternative names must cover the host or IP you connect to. Default MySQL
+and MariaDB certificates often lack them.
 
-```toml
-tls = true                     # require TLS; verify cert against system roots
-# tls_ca = "/etc/ssl/db-ca.pem"  # trust this PEM CA bundle instead of the built-in roots
-# tls_insecure = true            # accept invalid/self-signed certs, skip hostname check (dangerous)
-```
+`tls_insecure = true` disables certificate and hostname verification.
+It requires `tls = true` and cannot be combined with `tls_ca`. OAuth-only
+deployments check local TLS settings at startup and verify the database
+certificate when connecting.
 
-With `tls = true` and no other options, sql-mcp refuses to connect if the server
-certificate doesn't verify (a default self-signed MySQL cert, for instance,
-fails as `UnknownIssuer`). Point `tls_ca` at the signing CA, or set
-`tls_insecure = true` on a trusted link, to proceed.
+For PostgreSQL, set `require_scram = true` under `[database]` to accept
+SCRAM-SHA-256 with or without channel binding. To require channel binding,
+use `require_channel_binding = true` with verified TLS. Both settings default
+to `false`. See the [upstream driver limitations](docs/http.md#upstream-database-driver-limitations)
+for details on password buffers in PostgreSQL, MySQL and MariaDB.
 
-`tls_ca` and `tls_insecure` require `tls = true` and are mutually exclusive with
-each other; any contradictory combination is a startup error.
+Network database setup has a 30-second deadline per connection, including
+startup validation and read-only checks. OAuth sign-in keeps its shorter
+three-second deadline. These limits do not apply to user SQL.
 
-One reality check for verified TLS: MySQL/MariaDB **auto-generated** server
-certificates contain no subjectAltName, and rustls (correctly) refuses to match
-a hostname against a SAN-less certificate, so `tls_ca` can never fully verify a
-default install, even with the right CA. For verified TLS, issue the server a
-certificate whose SAN covers the host you connect to. (A "verify-ca" mode, chain
-check without the hostname check, is currently blocked by an upstream
-mysql_async issue where its skip-hostname flag never takes effect; until then
-the choices are real certificates or `tls_insecure`.)
+## Query results
+
+- Send multiple statements separated by semicolons. Results arrive in order.
+  A later failure returns an `error` alongside earlier results.
+- Each MCP session keeps its own connection across calls. If it drops or is
+  evicted, the next call reports lost state and a later one reconnects.
+  sql-mcp never silently retries SQL. Stdio has no inactivity timeout.
+- Under `[database]`, `max_rows` defaults to 1,000 per result set,
+  `max_cell_bytes` to 16 KiB per value and `max_response_bytes` to 256 KiB
+  overall. Set a cap to `0` to disable it. Look for `"truncated": true` or
+  `…[truncated; N bytes total]`. Use SQL `LIMIT` to reduce the query itself.
+- MySQL, MariaDB and SQLite return typed values where possible, exact
+  decimals as strings and binary data as `0x...` hex.
+- PostgreSQL returns values as text. Use `INSERT ... RETURNING` for IDs.
+  Each call runs in one transaction unless you supply transaction commands.
+  On error the implicit transaction rolls back. An aborted explicit
+  transaction needs `ROLLBACK` or recovery to a savepoint. `COPY FROM STDIN`
+  and `COPY TO STDOUT` are unsupported and drop the connection.
 
 ## Build
 
 ```sh
-cargo build --release   # -> target/release/sql-mcp (size-optimized profile)
-cargo test              # run the tests
+cargo build --release   # target/release/sql-mcp
+cargo test
 ```
 
 ### Docker
 
+The image contains the static binary on `scratch` (linux/amd64 and linux/arm64).
+For stdio with a network database, mount the config read-only.
+
 ```sh
-docker pull ghcr.io/dannydaemonic/sql-mcp:latest   # prebuilt (linux/amd64, linux/arm64)
-# or build it locally:
-docker build -t sql-mcp .
-docker run --rm -i -v "$PWD/sql-mcp.toml:/sql-mcp.toml:ro" sql-mcp
+docker run --rm -i -v "$PWD/sql-mcp.toml:/sql-mcp.toml:ro" ghcr.io/dannydaemonic/sql-mcp:latest
 ```
 
-The image is a static musl binary on `scratch`: a few MB and nothing else. No
-OS, no interpreter, no runtime.
-
-## Notes / current limits
-
-- A call may contain **multiple statements** (semicolon-separated) and
-  statements may return multiple result sets (e.g. `CALL`); the response is one
-  `result_sets` entry per statement/result set, in order. Everything is consumed
-  within the call. If a later statement fails, the earlier results are returned
-  together with an `"error"` field, and nothing (data *or* buffered errors) ever
-  leaks into the next call. (On PostgreSQL the earlier statements' *effects* are
-  also rolled back; see [Caveats](#caveats-and-compromises).)
-- Three output caps, each guarding a failure mode the others can't see:
-  `max_rows` per result set (default 1000), `max_cell_bytes` per value (default
-  16 KiB, since one huge `TEXT` cell can blow the budget under any row cap), and
-  `max_response_bytes` for the whole response (default 256 KiB, the global
-  backstop). `0` disables a cap. Capped result sets carry `"truncated": true`;
-  capped values end in `…[truncated; N bytes total]`; the caps are stated in the
-  tool description so the model narrows with `LIMIT`/`SUBSTRING` instead of
-  guessing. The caps protect memory and the model's context window; the database
-  still executes the full query, so only `LIMIT` in the SQL avoids that.
-- For MySQL/MariaDB and SQLite, result values are typed where it's safe
-  (integers become JSON numbers); `DECIMAL` and friends stay strings so precision
-  is never lost to a float, and binary values (`BLOB`, `VARBINARY`, `BIT`,
-  geometry) are hex-encoded as `0x...` rather than lossily decoded as UTF-8.
-  PostgreSQL returns every value as text; see
-  [Caveats](#caveats-and-compromises).
-- Each MCP session holds one persistent database connection once first used, so
-  session state (`USE`, `SET @vars`, temp tables) carries across its calls. If
-  the connection drops or is evicted, the next call reports the lost state
-  without executing and a later call reconnects; SQL is never silently retried,
-  because a retried write could execute twice. Stdio has exactly one such session
-  and no sql-mcp inactivity timeout.
-
-## Why this exists
-
-sql-mcp was built after evaluating an existing SQL MCP server that shipped as a
-5.2 GB Docker image: an embedded embedding model, a Python/ML runtime, and a
-catalog of helper tools, each re-implementing something SQL already does. This
-project is the counter-thesis. The model already speaks SQL, so the server's job
-is a secure transport, not a toolbox: one tool, a ~6 MB static binary,
-credentials in one locked-down file, and a read-only mode that is an enforceable
-guarantee rather than a request.
+Build locally with `docker build -t sql-mcp .`.
 
 ## License
 

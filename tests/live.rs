@@ -26,7 +26,7 @@ const BIG_DRAIN_REASONABLE_TIME: Duration = Duration::from_secs(120);
 const BIG_DRAIN_MAX_RSS_KB: u64 = 512 * 1024;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn testing_md_live_suite() -> Result<()> {
+async fn mysql_mariadb_live_suite() -> Result<()> {
     let tmp = TempDir::new().context("create integration-test tempdir")?;
     let certs = write_test_certs(tmp.path(), "mysql-server")?;
 
@@ -115,6 +115,7 @@ async fn testing_md_live_suite() -> Result<()> {
     test_24_restart_reconnect(&cfg.mysql_root, &mysql_container, &mysql)
         .await
         .context("test 24: container restart reconnect")?;
+    #[cfg(unix)]
     test_25_config_mode(&cfg.mysql_root)
         .await
         .context("test 25: config mode security")?;
@@ -131,9 +132,121 @@ async fn testing_md_live_suite() -> Result<()> {
         .await
         .context("test 31: MariaDB smoke")?;
 
+    test_oauth_password_accounts(tmp.path(), &mysql, "mysql")
+        .await
+        .context("MySQL OAuth password authentication")?;
+    test_oauth_password_accounts(tmp.path(), &maria, "mariadb")
+        .await
+        .context("MariaDB OAuth password authentication")?;
+
     drop(maria_container);
     drop(mysql_container);
     Ok(())
+}
+
+async fn test_oauth_password_accounts(dir: &Path, db: &DbInstance, driver: &str) -> Result<()> {
+    let config = write_cfg(
+        dir,
+        &format!("{driver}-oauth.toml"),
+        &format!(
+            "[database]\ndriver = {driver:?}\nhost = \"127.0.0.1\"\nport = {port}\n\
+             [http]\nlisten = \"127.0.0.1:0\"\n\
+             [http.oauth]\nissuer = \"http://127.0.0.1:1\"\ninsecure_http_loopback = true\n\
+             store = {store:?}\nusers = [\"writer\", \"oauth_no_password\"]\n",
+            port = db.port,
+            store = dir.join(format!("{driver}-oauth.store.db")),
+        ),
+        0o600,
+    )?;
+    let mut server = HttpServer::start(&config).await?;
+    let client = no_redirect_client();
+    let client_id = register_oauth_client(&client, &server.url).await?;
+    let (_, refresh) =
+        obtain_tokens(&client, &server.url, &client_id, "writer", "wpw", false).await?;
+    // Force a fresh database connection from the rotated credentials. The
+    // SQLite flow alone does not exercise encrypted password rewrapping.
+    let rotated = client
+        .post(format!("{}/token", server.url))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id.as_str()),
+            ("refresh_token", refresh.as_str()),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    let access = rotated["access_token"]
+        .as_str()
+        .context("rotated access token")?;
+    let session = bearer_mcp_initialize(&client, &server.url, access).await?;
+    let identity = bearer_mcp_sql(
+        &client,
+        &server.url,
+        access,
+        &session,
+        2,
+        "SELECT CURRENT_USER()",
+    )
+    .await?;
+    ensure!(
+        first_rows(&tool_payload(&identity)?)[0][0] == "writer@%",
+        "{identity}"
+    );
+
+    for (username, password) in [("writer", "incorrect"), ("oauth_no_password", "")] {
+        let (csrf, _) = fetch_sign_in_form(&client, &server.url, &client_id).await?;
+        let response = post_sign_in(&client, &server.url, &csrf, username, password, false).await?;
+        ensure!(response.status().is_success(), "{}", response.status());
+        ensure!(response.text().await?.contains("sign-in failed"));
+    }
+    if driver == "mariadb" {
+        // Exercise the handshake as well as the account definition. These
+        // methods require separate client support before SHOW CREATE USER.
+        let mut admin = root_conn(db, None).await?;
+        for plugin in ["ed25519", "parsec"] {
+            admin
+                .query_drop(format!("INSTALL SONAME 'auth_{plugin}'"))
+                .await?;
+            admin
+                .query_drop(format!(
+                    "ALTER USER 'writer'@'%' IDENTIFIED VIA {plugin} USING PASSWORD('wpw')"
+                ))
+                .await?;
+            let (token, _) =
+                obtain_tokens(&client, &server.url, &client_id, "writer", "wpw", false)
+                    .await
+                    .with_context(|| format!("sign in with {plugin}"))?;
+            let session = bearer_mcp_initialize(&client, &server.url, &token).await?;
+            let result = bearer_mcp_sql(
+                &client,
+                &server.url,
+                &token,
+                &session,
+                2,
+                "SELECT CURRENT_USER()",
+            )
+            .await?;
+            ensure!(
+                first_rows(&tool_payload(&result)?)[0][0] == "writer@%",
+                "{plugin}: {result}"
+            );
+        }
+        // The same password still works, but the account now also permits
+        // authentication without one. Recheck it on the new SQL socket.
+        admin.query_drop(
+            "ALTER USER 'writer'@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('wpw') OR unix_socket",
+        ).await?;
+        let next = bearer_mcp_initialize(&client, &server.url, access).await?;
+        let refused = bearer_mcp_sql(&client, &server.url, access, &next, 3, "SELECT 1").await?;
+        ensure!(
+            tool_is_error(&refused)
+                && tool_text(&refused).contains("does not require a supported password"),
+            "OAuth SQL session accepted mixed authentication: {refused}"
+        );
+    }
+    server.stop().await
 }
 
 #[derive(Clone, Copy)]
@@ -338,7 +451,12 @@ async fn seed_database(db: &DbInstance, kind: DbKind) -> Result<()> {
         "CREATE USER 'ro'@'%' IDENTIFIED BY 'ropw'",
         "GRANT SELECT, SHOW VIEW ON app.* TO 'ro'@'%'",
         "CREATE USER 'writer'@'%' IDENTIFIED BY 'wpw'",
+        "CREATE USER 'oauth_no_password'@'%'",
         "GRANT SELECT, INSERT ON app.* TO 'writer'@'%'",
+        // Exercise each server's own SHOW GRANTS quoting of column lists.
+        "CREATE TABLE column_grants (`start (local` INT, `end) on date` INT, amount INT)",
+        "GRANT SELECT (`start (local`) ON app.column_grants TO 'ro'@'%'",
+        "GRANT SELECT (`end) on date`), UPDATE (amount) ON app.column_grants TO 'writer'@'%'",
         "CREATE USER 'roleuser'@'%' IDENTIFIED BY 'rpw'",
         "CREATE ROLE r1",
         "GRANT SELECT ON app.* TO r1",
@@ -360,8 +478,9 @@ async fn seed_database(db: &DbInstance, kind: DbKind) -> Result<()> {
 
 fn db_cfg(driver: &str, port: u16, user: &str, password: &str, extra: &str) -> String {
     format!(
-        "[database]\ndriver = \"{driver}\"\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"{user}\"\n\
-         password = \"{password}\"\ndatabase = \"{DATABASE}\"\n{extra}"
+        "[database]\ndriver = \"{driver}\"\nhost = \"127.0.0.1\"\nport = {port}\n\
+         database = \"{DATABASE}\"\n{extra}\
+         [stdio]\nuser = \"{user}\"\npassword = \"{password}\"\n"
     )
 }
 
@@ -729,7 +848,7 @@ async fn test_16_read_only_ro(config: &Path, backend: &str) -> Result<()> {
 
 async fn test_17_writer_refused(config: &Path) -> Result<()> {
     let output = startup_with_config(config, &["--read-only"], &[]).await?;
-    ensure_refused(output, &["INSERT", "EXECUTE"])
+    ensure_refused(output, &["INSERT", "EXECUTE", "UPDATE"])
 }
 
 async fn test_18_roleuser_refused(config: &Path) -> Result<()> {
@@ -819,6 +938,7 @@ async fn test_24_restart_reconnect(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn test_25_config_mode(config: &Path) -> Result<()> {
     set_mode(config, 0o644)?;
     let result = startup_with_config(config, &[], &[]).await;

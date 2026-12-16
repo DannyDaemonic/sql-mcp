@@ -1,21 +1,25 @@
+use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use super::SessionAccess;
+use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use secrecy::ExposeSecret;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::{Client, SimpleQueryMessage};
-use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_util::task::AbortOnDropHandle;
 
-use crate::config::NetConfig;
+use crate::config::{Credentials, NetParams};
 use crate::driver::{
     BackendProfile, Driver, Limits, QueryOutput, ResultSet, cap_cell, estimate_bytes,
 };
+
+pub(super) mod auth;
 
 const DEFAULT_PORT: u16 = 5432;
 
@@ -27,93 +31,124 @@ const ROLLBACK_NOTE: &str = " (all statements of one call run in a single transa
      ROLLBACK TO <savepoint>, to clear it)";
 
 pub struct PostgresDriver {
-    pg_config: tokio_postgres::Config,
-
-    // `None` means plaintext (NoTls). Kept as the rustls config, not the connector, so
-    // each reconnect builds a fresh adapter from it.
-    tls: Option<rustls::ClientConfig>,
-    // One persistent session like the other network driver: tool calls are serial and a
-    // single session keeps SET/temp-table state stable. `None` means the previous call hit
-    // a connection-level error; the next call reconnects.
-    client: Mutex<Option<Client>>,
+    // This driver owns one physical connection. SessionDriver handles recovery.
+    session: Mutex<Option<PgSession>>,
     profile: &'static BackendProfile,
     read_only: bool,
 }
 
+/// A discarded protocol stream can be waiting for input from us (COPY IN).
+/// Dropping Client alone would leave its socket task and backend alive.
+struct PgSession {
+    client: Client,
+    task: AbortOnDropHandle<()>,
+}
+
+impl PgSession {
+    async fn discard(self) {
+        self.task.abort();
+        // Close the socket before returning the pool slot to another caller.
+        let _ = self.task.await;
+    }
+}
+
 impl PostgresDriver {
     pub async fn connect(
-        config: &NetConfig,
+        config: &NetParams,
+        credentials: impl std::borrow::Borrow<Credentials>,
         profile: &'static BackendProfile,
         read_only: bool,
+        oauth: bool,
     ) -> Result<Self> {
-        let mut pg_config = tokio_postgres::Config::new();
-        pg_config
-            .host(&config.host)
-            .port(config.port.unwrap_or(DEFAULT_PORT))
-            .user(&config.user)
-            .password(&config.password);
-        if let Some(db) = &config.database {
-            pg_config.dbname(db);
-        }
-
-        // Require or Disable, never Prefer: `tls = true` against a server without TLS must
-        // fail loudly, and `tls = false` must never silently upgrade.
-        pg_config.ssl_mode(if config.tls {
-            SslMode::Require
-        } else {
-            SslMode::Disable
-        });
-
-        let tls = if config.tls {
-            Some(build_tls(config)?)
-        } else {
-            None
-        };
-
-        let client = establish(&pg_config, &tls).await?;
+        let (client, connection) = auth::connect(config, credentials, oauth).await?;
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("[sql-mcp] postgres connection ended: {e}");
+            }
+        }));
+        let session = PgSession { client, task };
         Ok(Self {
-            pg_config,
-            tls,
-            client: Mutex::new(Some(client)),
+            session: Mutex::new(Some(session)),
             profile,
             read_only,
         })
     }
 }
 
-/// Open a connection and spawn its Connection task, which drives all socket I/O for the
-/// Client. When it ends (server shutdown, network drop) its error goes to stderr (stdout
-/// is the MCP transport), and exec notices the dead client on the next call.
-async fn establish(
-    pg_config: &tokio_postgres::Config,
-    tls: &Option<rustls::ClientConfig>,
-) -> Result<Client> {
-    Ok(match tls {
-        Some(tls) => {
-            let (client, connection) = pg_config
-                .connect(MakeRustlsConnect::new(tls.clone()))
-                .await
-                .context("failed to connect to the database")?;
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("[sql-mcp] postgres connection ended: {e}");
-                }
-            });
-            client
+fn connection_config(config: &NetParams, credentials: &Credentials) -> tokio_postgres::Config {
+    let mut pg_config = tokio_postgres::Config::new();
+    pg_config
+        .host(&config.host)
+        .port(config.port.unwrap_or(DEFAULT_PORT))
+        .user(&credentials.user)
+        .password(credentials.password.expose_secret())
+        .keepalives_idle(super::TCP_KEEPALIVE_IDLE);
+    if let Some(db) = &config.database {
+        pg_config.dbname(db);
+    }
+
+    // Require or Disable, never Prefer: `tls = true` against a server without TLS must
+    // fail loudly, and `tls = false` must never silently upgrade.
+    if config.require_channel_binding {
+        // tokio-postgres rejects a cleartext challenge *before* encoding
+        // the password when channel binding is mandatory.
+        pg_config.channel_binding(tokio_postgres::config::ChannelBinding::Require);
+    }
+    pg_config.ssl_mode(if config.tls {
+        SslMode::Require
+    } else {
+        SslMode::Disable
+    });
+    pg_config
+}
+
+type ConnectionTask = Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + Send>>;
+
+async fn assert_read_only_client(client: &Client) -> Result<()> {
+    let reach = Reach {
+        version_num: client
+            .query_one(
+                "SELECT pg_catalog.current_setting('server_version_num')::pg_catalog.int4",
+                &[],
+            )
+            .await
+            .context("reading server_version_num")?
+            .try_get(0)?,
+    };
+
+    let mut violations = Vec::new();
+    scan_roles(client, &reach, &mut violations).await?;
+    scan_admin_options(client, &reach, &mut violations).await?;
+    scan_ownership(client, &reach, &mut violations).await?;
+    scan_relation_acls(client, &reach, &mut violations).await?;
+    scan_misc_acls(client, &reach, &mut violations).await?;
+    scan_schema_acls(client, &reach, &mut violations).await?;
+    scan_database_acl(client, &reach, &mut violations).await?;
+    if reach.has_parameter_acl() {
+        scan_parameter_acls(client, &reach, &mut violations).await?;
+    }
+    scan_default_acls(client, &reach, &mut violations).await?;
+
+    if !violations.is_empty() {
+        // A superuser reaches every role and owns thousands of catalog objects; cap
+        // the listing so the refusal stays readable.
+        const MAX_LISTED: usize = 25;
+        let total = violations.len();
+        let mut listed = violations;
+        if total > MAX_LISTED {
+            listed.truncate(MAX_LISTED);
+            listed.push(format!("  ... and {} more", total - MAX_LISTED));
         }
-        None => {
-            let (client, connection) = pg_config
-                .connect(tokio_postgres::NoTls)
-                .await
-                .context("failed to connect to the database")?;
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("[sql-mcp] postgres connection ended: {e}");
-                }
-            });
-            client
-        }
-    })
+        bail!(
+            "account is not read-only; the following permit mutation (or could \
+             not be verified):\n{}\n\n\
+             Give the account only SELECT on tables, USAGE on schemas, and CONNECT \
+             on the database (and run REVOKE TEMP ON DATABASE <db> FROM PUBLIC), or \
+             run without --read-only.",
+            listed.join("\n")
+        );
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -130,87 +165,38 @@ impl Driver for PostgresDriver {
         self.profile.exec_notes()
     }
 
-    async fn assert_read_only(&self) -> Result<()> {
-        let guard = self.client.lock().await;
-        let client = match guard.as_ref() {
-            Some(client) => client,
-            None => unreachable!("assert_read_only runs right after connect"),
-        };
-
-        let version_rows =
-            catalog_rows(client, "SELECT current_setting('server_version_num')").await?;
-        let reach = Reach {
-            version_num: version_rows
-                .first()
-                .map(|row| cell(row, 0))
-                .unwrap_or_default()
-                .parse()
-                .context("parsing server_version_num")?,
-        };
-
-        let mut violations = Vec::new();
-        scan_roles(client, &reach, &mut violations).await?;
-        scan_admin_options(client, &reach, &mut violations).await?;
-        scan_ownership(client, &reach, &mut violations).await?;
-        scan_relation_acls(client, &reach, &mut violations).await?;
-        scan_misc_acls(client, &reach, &mut violations).await?;
-        scan_schema_acls(client, &reach, &mut violations).await?;
-        scan_database_acl(client, &reach, &mut violations).await?;
-        if reach.has_parameter_acl() {
-            scan_parameter_acls(client, &reach, &mut violations).await?;
-        }
-        scan_default_acls(client, &reach, &mut violations).await?;
-
-        if !violations.is_empty() {
-            // A superuser reaches every role and owns thousands of catalog objects; cap
-            // the listing so the refusal stays readable.
-            const MAX_LISTED: usize = 25;
-            let total = violations.len();
-            let mut listed = violations;
-            if total > MAX_LISTED {
-                listed.truncate(MAX_LISTED);
-                listed.push(format!("  ... and {} more", total - MAX_LISTED));
-            }
-            bail!(
-                "account is not read-only; the following permit mutation (or could \
-                 not be verified):\n{}\n\n\
-                 Give the account only SELECT on tables, USAGE on schemas, and CONNECT \
-                 on the database (and run REVOKE TEMP ON DATABASE <db> FROM PUBLIC), or \
-                 run without --read-only.",
-                listed.join("\n")
-            );
-        }
-        Ok(())
+    fn connection_closed(&self) -> bool {
+        self.session
+            .try_lock()
+            .is_ok_and(|session| session.as_ref().is_none_or(|pg| pg.client.is_closed()))
     }
 
-    async fn exec(&self, sql: &str, limits: Limits) -> Result<QueryOutput> {
-        let mut guard = self.client.lock().await;
-        match guard.as_ref() {
-            None => {
-                *guard = Some(
-                    establish(&self.pg_config, &self.tls)
-                        .await
-                        .context("reconnecting to the database")?,
-                );
-            }
+    async fn assert_read_only(&self) -> Result<()> {
+        let guard = self.session.lock().await;
+        let session = guard
+            .as_ref()
+            .expect("assert_read_only runs right after connect");
+        assert_read_only_client(&session.client).await
+    }
 
-            // The connection died between calls (its spawned task ended). Surface it like a
-            // mid-call fatal error rather than silently reconnecting: the model must learn
-            // the session state is gone before running anything that assumed it.
-            Some(client) if client.is_closed() => {
-                *guard = None;
-                bail!("{}", self.profile.connection_lost(self.read_only));
-            }
-            Some(_) => {}
-        }
-        let client = guard.as_ref().expect("connection established above");
-
+    async fn exec(&self, sql: &str, limits: Limits, access: &SessionAccess) -> Result<QueryOutput> {
+        let mut guard = tokio::select! {
+            biased;
+            error = access.cancelled() => return Err(error),
+            guard = self.session.lock() => guard,
+        };
+        let Some(session) = guard.as_ref().filter(|pg| !pg.client.is_closed()) else {
+            *guard = None;
+            bail!(self.profile.connection_lost(self.read_only));
+        };
+        let client = &session.client;
+        access.check().await?;
         match run_query(client, sql, limits).await {
             Ok(output) => Ok(output),
             // Broken connection: drop it so the next call reconnects, and never retry the
             // statement; if it was a write, a retry could run it twice.
-            Err(e) if e.is_closed() => {
-                *guard = None;
+            Err(e) if connection_lost(&e) => {
+                guard.take().unwrap().discard().await;
                 Err(anyhow::Error::new(e).context(self.profile.connection_lost(self.read_only)))
             }
 
@@ -218,19 +204,29 @@ impl Driver for PostgresDriver {
             // failure (COPY FROM STDIN / TO STDOUT does this). Session state is unknowable,
             // so drop the client now and let the next call reconnect cleanly.
             Err(e) if e.as_db_error().is_none() => {
-                *guard = None;
-                Err(anyhow::Error::new(e).context(format!(
+                guard.take().unwrap().discard().await;
+                Err(anyhow::Error::new(e).context(super::ConnectionLost(format!(
                     "the call failed at the protocol level (COPY FROM STDIN / TO STDOUT \
                      is not supported over this transport) and the connection was \
                      discarded; it will be re-established on the next call with fresh \
                      session state; {}",
                     self.profile.lost_state(self.read_only)
-                )))
+                ))))
             }
 
             Err(e) => Err(anyhow::anyhow!(error_text(&e))),
         }
     }
+}
+
+// PostgreSQL may report a fatal server error before the client observes EOF.
+// Even mid-batch the connection is gone and cannot accept a ROLLBACK.
+fn connection_lost(error: &tokio_postgres::Error) -> bool {
+    error.is_closed()
+        || matches!(
+            error.as_db_error().and_then(|db| db.parsed_severity()),
+            Some(Severity::Fatal | Severity::Panic)
+        )
 }
 
 /// Render a tokio_postgres::Error usefully: its Display is only a category ("db error",
@@ -345,7 +341,7 @@ async fn run_query(
 
             // Closed or protocol-level failures are fatal to the session; the whole call
             // fails and exec discards the client.
-            Err(e) if e.is_closed() || e.as_db_error().is_none() => return Err(e),
+            Err(e) if connection_lost(&e) || e.as_db_error().is_none() => return Err(e),
             Err(e) => {
                 if let Some(set) = current.take() {
                     result_sets.push(finish_set(set));
@@ -390,37 +386,47 @@ fn finish_set(
 // default ACLs for future objects. Every entry's is_grantable flag is checked too: any
 // privilege held WITH GRANT OPTION is privilege mutation, however harmless the privilege.
 
-/// Decides which roles count as reachable from the connecting account: it can use a role's
-/// privileges if the membership confers INHERIT (pg_has_role 'USAGE') or can be assumed with
-/// SET ROLE (pg_has_role 'SET', PostgreSQL 16+). Plain 'MEMBER' would be broader on 16+, also
-/// matching memberships granted WITH SET FALSE, INHERIT FALSE whose privileges are not usable.
-/// Before 16 every membership is SET ROLE-able, so 'MEMBER' is exact there. Role attributes
-/// are stricter: never inherited, only exercised by becoming the role, so they use set_pred.
+/// Start at the login, even when a default role changes current_user.
+/// SET ROLE NONE always lets the user return to the login's own privileges.
 struct Reach {
     version_num: i32,
 }
 
 impl Reach {
-    /// Can current_user use or assume the role whose oid is `oid_expr`?
+    /// PostgreSQL 16+ permits SET without INHERIT and vice versa. An
+    /// assumable role can inherit grants that the login cannot inherit
+    /// directly. Compute that closure once per catalog scan.
+    fn roles_cte(&self) -> &'static str {
+        if self.version_num < 160000 {
+            return "";
+        }
+        "WITH RECURSIVE usable_roles(oid) AS (
+            SELECT oid FROM pg_catalog.pg_roles
+            WHERE pg_catalog.pg_has_role(session_user, oid, 'SET')
+            UNION
+            SELECT m.roleid FROM pg_catalog.pg_auth_members m
+            JOIN usable_roles r ON r.oid = m.member
+            WHERE m.inherit_option
+        )"
+    }
+
     fn pred(&self, oid_expr: &str) -> String {
         if self.version_num >= 160000 {
-            format!(
-                "(pg_has_role(current_user, {oid_expr}, 'USAGE') \
-                 OR pg_has_role(current_user, {oid_expr}, 'SET'))"
-            )
+            format!("{oid_expr} IN (SELECT oid FROM usable_roles)")
         } else {
-            format!("pg_has_role(current_user, {oid_expr}, 'MEMBER')")
+            // Before 16 every membership permits SET ROLE.
+            self.set_pred(oid_expr)
         }
     }
 
-    /// Can current_user become the role (SET ROLE)? Required for role attributes, which an
-    /// inherit-only membership never confers.
+    /// Role attributes require actually assuming the role.
     fn set_pred(&self, oid_expr: &str) -> String {
-        if self.version_num >= 160000 {
-            format!("pg_has_role(current_user, {oid_expr}, 'SET')")
+        let mode = if self.version_num >= 160000 {
+            "SET"
         } else {
-            format!("pg_has_role(current_user, {oid_expr}, 'MEMBER')")
-        }
+            "MEMBER"
+        };
+        format!("pg_catalog.pg_has_role(session_user, {oid_expr}, '{mode}')")
     }
 
     /// The common ACL-grantee form: PUBLIC (oid 0) or a reachable role. The oid-0 guard must
@@ -455,9 +461,14 @@ fn violation(finding: impl AsRef<str>, reason: &str, fix: &str) -> String {
 }
 
 /// Run a catalog query and return its rows as text cells (`None` is NULL).
-async fn catalog_rows(client: &Client, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+async fn catalog_rows(
+    client: &Client,
+    reach: &Reach,
+    sql: &str,
+) -> Result<Vec<Vec<Option<String>>>> {
+    let sql = format!("{} {sql}", reach.roles_cte());
     let messages = client
-        .simple_query(sql)
+        .simple_query(&sql)
         .await
         .context("inspecting catalogs for the read-only assertion")?;
     let mut rows = Vec::new();
@@ -480,6 +491,7 @@ fn cell(row: &[Option<String>], i: usize) -> &str {
 async fn scan_roles(client: &Client, reach: &Reach, violations: &mut Vec<String>) -> Result<()> {
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls,
@@ -533,6 +545,7 @@ async fn scan_admin_options(
 ) -> Result<()> {
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT quote_ident(m.rolname), quote_ident(r.rolname)
@@ -740,7 +753,7 @@ async fn scan_ownership(
             reach.pred("sb.subowner")
         ));
     }
-    let rows = catalog_rows(client, &sql).await?;
+    let rows = catalog_rows(client, reach, &sql).await?;
     for row in &rows {
         let (kind, name, owner) = (cell(row, 0), cell(row, 1), cell(row, 2));
 
@@ -772,6 +785,7 @@ async fn scan_relation_acls(
     let grantee = reach.grantee_pred();
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT c.relkind, quote_ident(n.nspname) || '.' || quote_ident(c.relname),
@@ -851,6 +865,7 @@ async fn scan_misc_acls(
     let grantee = reach.grantee_pred();
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT 'TYPE', quote_ident(n.nspname) || '.' || quote_ident(t.typname),
@@ -938,6 +953,7 @@ async fn scan_schema_acls(
 ) -> Result<()> {
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT quote_ident(n.nspname), a.privilege_type,
@@ -981,6 +997,7 @@ async fn scan_database_acl(
 ) -> Result<()> {
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT quote_ident(d.datname), d.datacl IS NULL, a.privilege_type,
@@ -1035,6 +1052,7 @@ async fn scan_parameter_acls(
 ) -> Result<()> {
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT p.parname, a.privilege_type, COALESCE(quote_ident(gr.rolname), 'PUBLIC'), a.is_grantable
@@ -1076,6 +1094,7 @@ async fn scan_default_acls(
 ) -> Result<()> {
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT d.defaclobjtype, COALESCE(quote_ident(n.nspname), '<all schemas>'),
@@ -1114,6 +1133,7 @@ async fn scan_default_acls(
 
     let rows = catalog_rows(
         client,
+        reach,
         &format!(
             r#"
         SELECT quote_ident(n.nspname) || '.' || quote_ident(p.proname), a.privilege_type,
@@ -1213,7 +1233,7 @@ fn predefined_role_violation(rolname: &str) -> Option<String> {
 /// Build the rustls config. `tls = true` alone verifies against the built-in webpki roots;
 /// `tls_ca` replaces them with the given PEM bundle; `tls_insecure` skips certificate and
 /// hostname verification entirely. config.rs has already rejected contradictory combinations.
-fn build_tls(config: &NetConfig) -> Result<rustls::ClientConfig> {
+fn build_tls(config: &NetParams) -> Result<rustls::ClientConfig> {
     let builder = rustls::ClientConfig::builder();
     if config.tls_insecure {
         return Ok(builder
@@ -1221,26 +1241,11 @@ fn build_tls(config: &NetConfig) -> Result<rustls::ClientConfig> {
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert::default()))
             .with_no_client_auth());
     }
-    let mut roots = rustls::RootCertStore::empty();
-    if let Some(ca) = &config.tls_ca {
-        let mut added = 0usize;
-        for cert in CertificateDer::pem_file_iter(ca)
-            .with_context(|| format!("reading tls_ca {}", ca.display()))?
-        {
-            let cert = cert.with_context(|| format!("parsing tls_ca {}", ca.display()))?;
-            roots
-                .add(cert)
-                .with_context(|| format!("adding certificate from tls_ca {}", ca.display()))?;
-            added += 1;
-        }
-        ensure!(
-            added > 0,
-            "tls_ca {} contains no certificates",
-            ca.display()
-        );
+    let roots = if let Some(ca) = &config.tls_ca {
+        super::tls_ca_roots(ca, false)?
     } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+    };
     Ok(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
@@ -1386,28 +1391,14 @@ mod tests {
     }
 
     #[test]
-    fn reachability_predicate_tracks_server_version() {
-        // PostgreSQL 16+ distinguishes usable memberships (INHERIT or SET ROLE) from inert
-        // ones (WITH SET FALSE, INHERIT FALSE).
-        let modern = Reach {
-            version_num: 160000,
-        };
-        assert!(modern.pred("oid").contains("'USAGE'"));
-        assert!(modern.pred("oid").contains("'SET'"));
-
-        // Attributes need SET ROLE specifically, never inheritance.
-        assert!(!modern.set_pred("oid").contains("'USAGE'"));
-        assert!(modern.set_pred("oid").contains("'SET'"));
-
-        // Before 16, every membership is SET ROLE-able: MEMBER is exact (and 'SET' is not a
-        // pg_has_role mode).
+    fn legacy_postgres_uses_only_available_catalog_features() {
         let legacy = Reach {
             version_num: 150004,
         };
-        assert_eq!(
-            legacy.pred("oid"),
-            "pg_has_role(current_user, oid, 'MEMBER')"
-        );
+        // Before 16 every membership is assumable, and pg_has_role
+        // does not support the SET mode.
+        assert!(legacy.pred("oid").contains("'MEMBER'"));
+        assert!(legacy.roles_cte().is_empty());
         assert!(legacy.has_parameter_acl());
         assert!(
             !Reach {

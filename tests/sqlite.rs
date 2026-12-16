@@ -1,12 +1,7 @@
 //! SQLite integration suite; no Docker required.
 //!
-//! Dogfooding by design: the database is created, populated, and queried
-//! exclusively through the sql-mcp binary. Only the final verification
-//! step opens the file independently (with rusqlite, i.e. canonical SQLite)
-//! to prove what the binary wrote is a well-formed SQLite database with the
-//! expected contents and column types. When the backend swaps from rusqlite
-//! to the pure-Rust `turso`, that verifier becomes the file-format
-//! compatibility proof, and these tests should survive the swap unchanged.
+//! Drive the binary over MCP, then reopen the file with rusqlite to verify
+//! the persisted values and SQLite storage classes independently of MCP.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,45 +62,55 @@ struct Configs {
 
 impl Configs {
     fn write(dir: &Path, db: &Path, missing: &Path) -> Result<Self> {
+        // sqlite has no accounts, so the stdio principal is just the (empty)
+        // [stdio] table turning the transport on.
         let base = format!("[database]\ndriver = \"sqlite\"\npath = {db:?}\n");
         let missing_base = format!("[database]\ndriver = \"sqlite\"\npath = {missing:?}\n");
+        let stdio = "[stdio]\n";
         Ok(Self {
             create: write_cfg(
                 dir,
                 "create.toml",
-                &(base.clone() + "create = true\n"),
+                &(base.clone() + "create = true\n" + stdio),
                 0o600,
             )?,
-            plain: write_cfg(dir, "plain.toml", &base, 0o600)?,
+            plain: write_cfg(dir, "plain.toml", &(base.clone() + stdio), 0o600)?,
             max_rows: write_cfg(
                 dir,
                 "max-rows.toml",
-                &(base.clone() + "max_rows = 5\n"),
+                &(base.clone() + "max_rows = 5\n" + stdio),
                 0o600,
             )?,
             read_only: write_cfg(
                 dir,
                 "read-only.toml",
-                &(base.clone() + "read_only = true\n"),
+                &(base.clone() + "read_only = true\n" + stdio),
                 0o600,
             )?,
-            missing_no_create: write_cfg(dir, "missing.toml", &missing_base, 0o600)?,
+            missing_no_create: write_cfg(
+                dir,
+                "missing.toml",
+                &(missing_base.clone() + stdio),
+                0o600,
+            )?,
             missing_read_only: write_cfg(
                 dir,
                 "missing-ro.toml",
-                &(missing_base + "read_only = true\n"),
+                &(missing_base + "read_only = true\n" + stdio),
                 0o600,
             )?,
             memory: write_cfg(
                 dir,
                 "memory.toml",
-                "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\n",
+                &("[database]\ndriver = \"sqlite\"\npath = \":memory:\"\n".to_string() + stdio),
                 0o600,
             )?,
             memory_read_only: write_cfg(
                 dir,
                 "memory-ro.toml",
-                "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\nread_only = true\n",
+                &("[database]\ndriver = \"sqlite\"\npath = \":memory:\"\nread_only = true\n"
+                    .to_string()
+                    + stdio),
                 0o600,
             )?,
         })
@@ -288,8 +293,7 @@ async fn test_read_only(cfg: &Configs, dir: &Path, db: &Path) -> Result<()> {
         );
     }
 
-    // ATTACH cannot open a second (writable) file: blocked by the ATTACH
-    // limit, with the literal-path handling (no SQLITE_OPEN_URI) as backup.
+    // The authorizer must reject ATTACH for both literal filenames and URIs.
     let evil = dir.join("evil.db");
     let attach_plain = mcp
         .call(&format!("ATTACH DATABASE '{}' AS w", evil.display()))
@@ -355,10 +359,6 @@ async fn test_unknown_cli_flag_refused() -> Result<()> {
     ensure_refused(output, &["unknown"])
 }
 
-/// Independent proof that the file sql-mcp wrote is a real SQLite database
-/// with correctly typed contents, verified by canonical SQLite (rusqlite).
-/// This stays when the backend swaps to turso, becoming the file-format
-/// compatibility check.
 fn verify_file_with_canonical_sqlite(db: &Path) -> Result<()> {
     let conn = rusqlite::Connection::open_with_flags(
         db,

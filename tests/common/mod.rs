@@ -4,7 +4,6 @@
 #![allow(dead_code)] // each suite compiles its own copy; not all use every helper
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -74,6 +73,7 @@ pub fn write_test_certs(dir: &Path, server_cn: &str) -> Result<CertPaths> {
     fs::write(&server_cert_path, server_cert.pem())?;
     fs::write(&server_key_path, server_key.serialize_pem())?;
     fs::write(&wrong_ca, wrong_ca_cert.pem())?;
+    #[cfg(unix)]
     set_mode(&server_key_path, 0o600)?;
 
     Ok(CertPaths {
@@ -87,11 +87,17 @@ pub fn write_test_certs(dir: &Path, server_cn: &str) -> Result<CertPaths> {
 pub fn write_cfg(dir: &Path, name: &str, contents: &str, mode: u32) -> Result<PathBuf> {
     let path = dir.join(name);
     fs::write(&path, contents)?;
+    #[cfg(unix)]
     set_mode(&path, mode)?;
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(path)
 }
 
+#[cfg(unix)]
 pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let mut perms = fs::metadata(path)?.permissions();
     perms.set_mode(mode);
     fs::set_permissions(path, perms)?;
@@ -278,6 +284,394 @@ impl McpSession {
         let _ = self.child.wait().await;
         Ok(())
     }
+}
+
+pub struct HttpServer {
+    child: Child,
+    pub url: String,
+    pub startup_log: String,
+}
+
+impl HttpServer {
+    /// Spawn the binary and parse the ephemeral port from its stderr banner.
+    pub async fn start(config: &Path) -> Result<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sql-mcp"))
+            .kill_on_drop(true)
+            .arg("-c")
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .env_remove("SQL_MCP_MODE")
+            .spawn()
+            .context("spawn sql-mcp")?;
+        let stderr = child.stderr.take().context("child stderr")?;
+        let mut lines = BufReader::new(stderr).lines();
+
+        let mut startup_log = Vec::new();
+        let url = loop {
+            let line = timeout(MCP_TIMEOUT, lines.next_line())
+                .await
+                .context("hang: no http banner on stderr")??
+                .with_context(|| {
+                    format!(
+                        "sql-mcp exited before the http banner; stderr:\n{}",
+                        startup_log.join("\n")
+                    )
+                })?;
+            startup_log.push(line.clone());
+            if let Some(rest) = line.split("http listening on ").nth(1)
+                && let Some(url) = rest.split_whitespace().next()
+            {
+                break url.trim_end_matches(['.', ',']).to_string();
+            }
+        };
+
+        // Keep draining stderr so the child never blocks on a full pipe.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        Ok(Self {
+            child,
+            url,
+            startup_log: startup_log.join("\n"),
+        })
+    }
+
+    pub async fn stop(&mut self) -> Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            bail!("sql-mcp exited prematurely: {status}");
+        }
+        self.child.kill().await?;
+        Ok(())
+    }
+}
+
+/// Extract the JSON-RPC response with the given id from a streamable-HTTP
+/// response: either a plain JSON body or an SSE stream whose `data:` events
+/// may include priming/keep-alive events before the actual response.
+pub async fn response_payload(response: reqwest::Response, id: u64) -> Result<Value> {
+    use futures_util::StreamExt;
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+
+    if content_type.starts_with("application/json") {
+        let value: Value = serde_json::from_slice(&response.bytes().await?)?;
+        ensure!(value["id"] == json!(id), "unexpected response id: {value}");
+        return Ok(value);
+    }
+    ensure!(
+        content_type.starts_with("text/event-stream"),
+        "unexpected content-type {content_type}"
+    );
+
+    let mut stream = response.bytes_stream();
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + MCP_TIMEOUT;
+    loop {
+        let chunk = timeout(deadline - tokio::time::Instant::now(), stream.next())
+            .await
+            .context("hang: SSE stream produced no response")?
+            .context("SSE stream ended before the response")??;
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+
+        // Scan complete lines only (a trailing partial line stays in `buf`).
+        while let Some(newline) = buf.find('\n') {
+            let line: String = buf.drain(..=newline).collect();
+            let line = line.trim_end();
+            if let Some(data) = line.strip_prefix("data: ")
+                && let Ok(value) = serde_json::from_str::<Value>(data)
+                && value["id"] == json!(id)
+            {
+                return Ok(value);
+            }
+        }
+    }
+}
+
+// ---- OAuth flow helpers (tests/oauth.rs and the docker suites) ----
+
+/// The loopback redirect URI test clients register; nothing listens there,
+/// so authorization codes are read from the Location header (see
+/// `no_redirect_client`).
+pub const REDIRECT_URI: &str = "http://127.0.0.1:49152/callback";
+pub const PKCE_VERIFIER: &str = "test-verifier-test-verifier-test-verifier-1";
+
+pub fn pkce_challenge() -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(PKCE_VERIFIER.as_bytes()))
+}
+
+/// A client that never follows redirects: the authorization code must be
+/// read out of the Location header, not chased to a dead callback port.
+pub fn no_redirect_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build reqwest client")
+}
+
+pub async fn register_oauth_client(client: &reqwest::Client, url: &str) -> Result<String> {
+    let response = client
+        .post(format!("{url}/register"))
+        .json(&json!({
+            "client_name": "oauth-suite",
+            "redirect_uris": [REDIRECT_URI],
+            "token_endpoint_auth_method": "none",
+        }))
+        .send()
+        .await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::CREATED,
+        "register: {}",
+        response.status()
+    );
+    let body: Value = response.json().await?;
+    body["client_id"]
+        .as_str()
+        .map(str::to_owned)
+        .context("client_id missing from registration response")
+}
+
+pub fn sign_in_form_request(
+    client: &reqwest::Client,
+    url: &str,
+    client_id: &str,
+) -> reqwest::RequestBuilder {
+    client.get(format!("{url}/authorize")).query(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", REDIRECT_URI),
+        ("state", "test-state"),
+        ("code_challenge", &pkce_challenge()),
+        ("code_challenge_method", "S256"),
+    ])
+}
+
+/// GET /authorize and pull the CSRF token out of the sign-in form.
+pub async fn fetch_sign_in_form(
+    client: &reqwest::Client,
+    url: &str,
+    client_id: &str,
+) -> Result<(String, String)> {
+    let response = sign_in_form_request(client, url, client_id).send().await?;
+    ensure!(
+        response.status().is_success(),
+        "authorize form: {}",
+        response.status()
+    );
+    let page = response.text().await?;
+    let csrf = csrf_from_page(&page).context("csrf token missing from sign-in form")?;
+    Ok((csrf, page))
+}
+
+/// Pull the CSRF token out of a rendered sign-in page.
+pub fn csrf_from_page(page: &str) -> Option<String> {
+    page.split("name=\"csrf\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(str::to_string)
+}
+
+pub async fn post_sign_in(
+    client: &reqwest::Client,
+    url: &str,
+    csrf: &str,
+    username: &str,
+    password: &str,
+    read_only: bool,
+) -> Result<reqwest::Response> {
+    let mut fields = vec![
+        ("csrf", csrf.to_string()),
+        ("username", username.to_string()),
+        ("password", password.to_string()),
+    ];
+    if read_only {
+        fields.push(("read_only", "1".to_string()));
+    }
+    Ok(client
+        .post(format!("{url}/authorize"))
+        .form(&fields)
+        .send()
+        .await?)
+}
+
+/// Sign in and exchange the resulting code for tokens - the full front half
+/// of the flow - also proving the code is single-use.
+pub async fn obtain_tokens(
+    client: &reqwest::Client,
+    url: &str,
+    client_id: &str,
+    username: &str,
+    password: &str,
+    read_only: bool,
+) -> Result<(String, String)> {
+    let (csrf, _) = fetch_sign_in_form(client, url, client_id).await?;
+    let response = post_sign_in(client, url, &csrf, username, password, read_only).await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::SEE_OTHER,
+        "sign-in did not redirect: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let location = response
+        .headers()
+        .get("location")
+        .context("missing Location")?
+        .to_str()?
+        .to_string();
+    ensure!(
+        location.starts_with(REDIRECT_URI) && location.contains("state=test-state"),
+        "unexpected redirect: {location}"
+    );
+    let code = location
+        .split("code=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .context("code missing from redirect")?;
+
+    let malformed_verifier = client
+        .post(format!("{url}/token"))
+        .form(&[
+            ("grant_type", "authorization_code".to_string()),
+            ("code", code.to_string()),
+            ("client_id", client_id.to_string()),
+            ("redirect_uri", REDIRECT_URI.to_string()),
+            ("code_verifier", "short".to_string()),
+        ])
+        .send()
+        .await?;
+    ensure!(malformed_verifier.status() == reqwest::StatusCode::BAD_REQUEST);
+    let malformed_verifier: Value = malformed_verifier.json().await?;
+    ensure!(
+        malformed_verifier["error"] == json!("invalid_request"),
+        "{malformed_verifier}"
+    );
+
+    let exchange = |code: String| {
+        client
+            .post(format!("{url}/token"))
+            .form(&[
+                ("grant_type", "authorization_code".to_string()),
+                ("code", code),
+                ("client_id", client_id.to_string()),
+                ("redirect_uri", REDIRECT_URI.to_string()),
+                ("code_verifier", PKCE_VERIFIER.to_string()),
+            ])
+            .send()
+    };
+    let response = exchange(code.to_string()).await?;
+    ensure!(
+        response.status().is_success(),
+        "token exchange: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let body: Value = response.json().await?;
+    ensure!(body["token_type"] == json!("Bearer"), "{body}");
+    ensure!(body["expires_in"].is_i64(), "{body}");
+
+    // A spent code must never work again.
+    let replay = exchange(code.to_string()).await?;
+    ensure!(replay.status() == reqwest::StatusCode::BAD_REQUEST);
+    let replay: Value = replay.json().await?;
+    ensure!(replay["error"] == json!("invalid_grant"), "{replay}");
+
+    Ok((
+        body["access_token"]
+            .as_str()
+            .context("access_token")?
+            .to_string(),
+        body["refresh_token"]
+            .as_str()
+            .context("refresh_token")?
+            .to_string(),
+    ))
+}
+
+pub fn bearer_mcp_post(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    session: Option<&str>,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    let mut request = client
+        .post(url)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(body.to_string());
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", session);
+    }
+    request
+}
+
+pub async fn bearer_mcp_initialize(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> Result<String> {
+    let response = bearer_mcp_post(client, url, token, None, &initialize_request())
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "initialize: {}",
+        response.status()
+    );
+    let session = response
+        .headers()
+        .get("mcp-session-id")
+        .context("missing mcp-session-id")?
+        .to_str()?
+        .to_owned();
+    response_payload(response, 1).await?;
+    let initialized = bearer_mcp_post(
+        client,
+        url,
+        token,
+        Some(&session),
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .send()
+    .await?;
+    ensure!(initialized.status() == reqwest::StatusCode::ACCEPTED);
+    Ok(session)
+}
+
+pub async fn bearer_mcp_sql(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    session: &str,
+    id: u64,
+    sql: &str,
+) -> Result<Value> {
+    let response = bearer_mcp_post(
+        client,
+        url,
+        token,
+        Some(session),
+        &json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"sql_exec","arguments":{"sql":sql}}
+        }),
+    )
+    .send()
+    .await?;
+    ensure!(
+        response.status().is_success(),
+        "tools/call: {}",
+        response.status()
+    );
+    response_payload(response, id).await
 }
 
 pub fn rss_kb(pid: u32) -> Option<u64> {

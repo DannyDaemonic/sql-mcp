@@ -1,14 +1,19 @@
+use super::SessionAccess;
 use anyhow::{Context, Result, bail};
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::*;
-use mysql_async::{Column, Conn, Opts, OptsBuilder, SslOpts, Value};
+use mysql_async::{Column, Conn, OptsBuilder, SslOpts, Value};
+use secrecy::ExposeSecret;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
-use crate::config::NetConfig;
+use crate::config::{Credentials, NetParams};
 use crate::driver::{
-    BackendProfile, Driver, Limits, QueryOutput, ResultSet, cap_cell, estimate_bytes,
-    float_to_json, to_hex,
+    BackendProfile, Driver, Limits, QueryOutput, ResultSet, TCP_KEEPALIVE_IDLE, cap_cell,
+    estimate_bytes, float_to_json, to_hex,
 };
+
+pub(super) mod oauth;
 
 const READ_ONLY_PRIVILEGES: &[&str] = &["SELECT", "SHOW VIEW", "USAGE"];
 
@@ -19,10 +24,7 @@ const BINARY_CHARSET: u16 = 63;
 const DEFAULT_PORT: u16 = 3306;
 
 pub struct MySqlDriver {
-    opts: Opts,
-    // One persistent connection, not a pool: tool calls are serial, and a single
-    // session keeps USE/SET/temp-table state stable across calls. `None` means the
-    // previous call hit a fatal (connection-level) error; the next call reconnects.
+    // SessionDriver replaces this entire driver after connection loss.
     conn: Mutex<Option<Conn>>,
     profile: &'static BackendProfile,
     read_only: bool,
@@ -30,42 +32,107 @@ pub struct MySqlDriver {
 
 impl MySqlDriver {
     pub async fn connect(
-        config: &NetConfig,
+        config: &NetParams,
+        credentials: impl std::borrow::Borrow<Credentials>,
         profile: &'static BackendProfile,
         read_only: bool,
+        oauth: bool,
     ) -> Result<Self> {
-        let mut opts = OptsBuilder::default()
-            .ip_or_hostname(config.host.clone())
-            .tcp_port(config.port.unwrap_or(DEFAULT_PORT))
-            .user(Some(config.user.clone()))
-            .pass(Some(config.password.clone()))
-            .db_name(config.database.clone());
-
-        if config.tls {
-            let mut ssl = SslOpts::default();
-            if let Some(ca) = &config.tls_ca {
-                ssl = ssl.with_root_certs(vec![ca.clone().into()]);
-            }
-            if config.tls_insecure {
-                ssl = ssl
-                    .with_danger_accept_invalid_certs(true)
-                    .with_danger_skip_domain_validation(true);
-            }
-            opts = opts.ssl_opts(ssl);
-        }
-
-        let opts = Opts::from(opts);
-
-        let conn = Conn::new(opts.clone())
+        let opts = connection_options(config, credentials.borrow(), oauth)?;
+        let username = oauth.then(|| credentials.borrow().user.clone());
+        drop(credentials);
+        let mut conn = Conn::new(opts)
             .await
             .context("failed to connect to the database")?;
+        if let Some(username) = username {
+            oauth::verify_password_account(&mut conn, &username).await?;
+        }
         Ok(Self {
-            opts,
             conn: Mutex::new(Some(conn)),
             profile,
             read_only,
         })
     }
+}
+
+fn connection_options(
+    config: &NetParams,
+    credentials: &Credentials,
+    oauth: bool,
+) -> Result<OptsBuilder> {
+    // mysql_async 0.37 may negotiate caching_sha2_password before we can
+    // inspect the account. Without TLS its RSA helper panics on oversized
+    // input. Allow room for SHA-1 OAEP padding (RFC 8017 §7.1.1) and the
+    // terminating NUL even on a 1024-bit key. This can go once it is fallible.
+    const MAX_RSA_PASSWORD_BYTES: usize = 128 - (2 * 20 + 2) - 1;
+    if oauth && !config.tls && credentials.password.expose_secret().len() > MAX_RSA_PASSWORD_BYTES {
+        bail!("OAuth passwords over {MAX_RSA_PASSWORD_BYTES} bytes require database TLS");
+    }
+    let mut opts = OptsBuilder::default()
+        .ip_or_hostname(config.host.clone())
+        .tcp_port(config.port.unwrap_or(DEFAULT_PORT))
+        .user(Some(credentials.user.clone()))
+        .pass(Some(credentials.password.expose_secret().to_owned()))
+        .db_name(config.database.clone())
+        .tcp_keepalive(Some(TCP_KEEPALIVE_IDLE));
+
+    if config.tls {
+        let mut ssl = SslOpts::default();
+        if let Some(ca) = &config.tls_ca {
+            // mysql_async otherwise adds the bundle to its public roots.
+            ssl = ssl
+                .with_disable_built_in_roots(true)
+                .with_root_certs(vec![ca.clone().into()]);
+        }
+        if config.tls_insecure {
+            ssl = ssl
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true);
+        }
+        opts = opts.ssl_opts(ssl);
+    }
+
+    if oauth {
+        opts = opts.prefer_socket(false);
+    }
+    Ok(opts)
+}
+
+async fn assert_read_only_conn(conn: &mut Conn) -> Result<()> {
+    // MariaDB can append a password verifier. Consume each row immediately
+    // and return only trusted, static descriptions to the caller.
+    let violations = conn
+        .query_fold(
+            "SHOW GRANTS",
+            Vec::new(),
+            |mut violations, mut row: mysql_async::Row| {
+                let reason = match row.take::<Value, _>(0) {
+                    Some(Value::Bytes(bytes)) => {
+                        let bytes = Zeroizing::new(bytes);
+                        match std::str::from_utf8(&bytes) {
+                            Ok(line) => grant_violation(line),
+                            Err(_) => Some("unreadable grant".to_owned()),
+                        }
+                    }
+                    _ => Some("missing grant".to_owned()),
+                };
+                if let Some(reason) = reason {
+                    violations.push(format!("  disqualifying: {reason}"));
+                }
+                violations
+            },
+        )
+        .await?;
+    if !violations.is_empty() {
+        bail!(
+            "account is not read-only; the following grants permit mutation \
+             (or could not be verified):\n{}\n\n\
+             Grant this account only SELECT (and optionally SHOW VIEW), or run \
+             without --read-only.",
+            violations.join("\n")
+        );
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -82,43 +149,32 @@ impl Driver for MySqlDriver {
         self.profile.exec_notes()
     }
 
+    fn connection_closed(&self) -> bool {
+        self.conn
+            .try_lock()
+            .is_ok_and(|conn| conn.as_ref().is_none_or(Conn::is_disconnected))
+    }
+
     async fn assert_read_only(&self) -> Result<()> {
         let mut guard = self.conn.lock().await;
         let conn = match guard.as_mut() {
             Some(conn) => conn,
             None => unreachable!("assert_read_only runs right after connect"),
         };
-        let grants: Vec<String> = conn.query("SHOW GRANTS").await?;
-
-        let mut violations = Vec::new();
-        for line in &grants {
-            if let Some(reason) = grant_violation(line) {
-                violations.push(format!("  {line}\n      -> disqualifying: {reason}"));
-            }
-        }
-        if !violations.is_empty() {
-            bail!(
-                "account is not read-only; the following grants permit mutation \
-                 (or could not be verified):\n{}\n\n\
-                 Grant this account only SELECT (and optionally SHOW VIEW), or run \
-                 without --read-only.",
-                violations.join("\n")
-            );
-        }
-        Ok(())
+        assert_read_only_conn(conn).await
     }
 
-    async fn exec(&self, sql: &str, limits: Limits) -> Result<QueryOutput> {
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(
-                Conn::new(self.opts.clone())
-                    .await
-                    .context("reconnecting to the database")?,
-            );
-        }
-        let conn = guard.as_mut().expect("connection established above");
-
+    async fn exec(&self, sql: &str, limits: Limits, access: &SessionAccess) -> Result<QueryOutput> {
+        let mut guard = tokio::select! {
+            biased;
+            error = access.cancelled() => return Err(error),
+            guard = self.conn.lock() => guard,
+        };
+        let Some(conn) = guard.as_mut().filter(|conn| !conn.is_disconnected()) else {
+            *guard = None;
+            bail!(self.profile.connection_lost(self.read_only));
+        };
+        access.check().await?;
         match run_query(conn, sql, limits).await {
             Ok(output) => Ok(output),
             // The connection is broken: drop it so the next call reconnects, and never
@@ -319,64 +375,184 @@ fn format_temporal(value: &Value) -> String {
     }
 }
 
+/// Given the text after a column list's opening '(' in SHOW GRANTS, consume
+/// one identifier at a time. A doubled identifier quote is a literal quote.
+fn after_grant_columns(mut rest: &str) -> Option<&str> {
+    loop {
+        rest = rest.trim_start();
+        match rest.chars().next()? {
+            quote @ ('`' | '"') => {
+                rest = rest.strip_prefix(quote)?;
+                loop {
+                    let (_, tail) = rest.split_once(quote)?;
+                    match tail.strip_prefix(quote) {
+                        Some(more) => rest = more,
+                        None => {
+                            rest = tail;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let tail = rest
+                    .trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+                if tail.len() == rest.len() {
+                    return None;
+                }
+                rest = tail;
+            }
+        }
+        rest = rest.trim_start();
+        if let Some(tail) = rest.strip_prefix(')') {
+            return Some(tail);
+        }
+        rest = rest.strip_prefix(',')?;
+    }
+}
+
 /// Inspect one SHOW GRANTS line. Returns Some(reason) if it permits mutation (or
 /// cannot be verified, such as a role grant), or None if it is read-only.
 fn grant_violation(line: &str) -> Option<String> {
-    let upper = line.trim().to_uppercase();
-
-    // WITH GRANT OPTION lets the account grant itself anything later.
-    if upper.contains("WITH GRANT OPTION") {
-        return Some("WITH GRANT OPTION".to_string());
+    let line = line.trim();
+    let Some(rest) = line
+        .get(6..)
+        .filter(|_| line[..6].eq_ignore_ascii_case("GRANT "))
+    else {
+        return Some("unrecognized grant statement".to_owned());
+    };
+    // Only copy privilege names. Punctuation and keywords in quoted column
+    // names have no bearing on where the privilege list ends.
+    let mut privileges = Zeroizing::new(String::with_capacity(rest.len()));
+    let mut chars = rest.chars();
+    let invalid = || Some("role or unverifiable grant".to_owned());
+    loop {
+        let Some(ch) = chars.next() else {
+            return invalid();
+        };
+        match ch {
+            '(' => {
+                let Some(tail) = after_grant_columns(chars.as_str()) else {
+                    return invalid();
+                };
+                if !tail.trim_start().starts_with(',')
+                    && !tail
+                        .get(..4)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(" ON "))
+                {
+                    return invalid();
+                }
+                chars = tail.chars();
+            }
+            ')' | '`' | '"' | '\'' => return invalid(),
+            _ => {
+                privileges.push(ch.to_ascii_uppercase());
+                if privileges.ends_with(" ON ") {
+                    let end = privileges.len() - 4;
+                    privileges.truncate(end);
+                    break;
+                }
+            }
+        }
     }
-
-    let rest = match upper.strip_prefix("GRANT ") {
-        Some(r) => r,
-        None => return Some("unrecognized grant statement".to_string()),
-    };
-
-    // Strip column-level lists like `SELECT (col1, col2)` before locating the ` ON `
-    // clause: a column name containing " ON " could otherwise truncate the privilege
-    // list early and hide later privileges. Doing it first also keeps inner commas
-    // from breaking the split below.
-    let rest = strip_parens(rest);
-
-    let privileges = match rest.find(" ON ") {
-        Some(idx) => &rest[..idx],
-        // No ON clause means a role grant (GRANT rolename TO user). MariaDB does not
-        // expand roles in SHOW GRANTS, so they cannot be verified; refuse.
-        None => return Some(format!("role or unverifiable grant: {}", line.trim())),
-    };
-
-    for priv_name in privileges.split(',') {
-        let priv_name = priv_name.trim();
-        if priv_name.is_empty() {
+    let option = b"WITH GRANT OPTION";
+    if chars
+        .as_str()
+        .as_bytes()
+        .windows(option.len())
+        .any(|w| w.eq_ignore_ascii_case(option))
+    {
+        return Some("WITH GRANT OPTION".to_owned());
+    }
+    let mut reasons = Vec::new();
+    for name in privileges.split(',').map(str::trim) {
+        if name.is_empty() {
+            return invalid();
+        }
+        if READ_ONLY_PRIVILEGES.contains(&name) {
             continue;
         }
-        if !READ_ONLY_PRIVILEGES.contains(&priv_name) {
-            return Some(priv_name.to_string());
+        // Never echo an unfamiliar token, even if it resembles a privilege.
+        let reason = [
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "EXECUTE",
+            "ALL PRIVILEGES",
+            "CREATE",
+            "DROP",
+            "ALTER",
+            "PROCESS",
+            "FILE",
+        ]
+        .into_iter()
+        .find(|known| *known == name)
+        .unwrap_or("unsupported privilege");
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
         }
     }
-    None
-}
-
-/// Remove parenthesized segments (column lists) from a privilege list.
-fn strip_parens(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
-    for c in s.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(c),
-            _ => {}
-        }
-    }
-    out
+    (!reasons.is_empty()).then(|| reasons.join(", "))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::grant_violation;
+    use super::{Credentials, NetParams, connection_options, grant_violation};
+
+    #[test]
+    fn explicit_tls_ca_replaces_the_public_roots() {
+        let credentials = Credentials {
+            user: "test".into(),
+            password: "pw".into(),
+        };
+        let mut config: NetParams = toml::from_str("host = 'db.example'\ntls = true").unwrap();
+        let uses_public_roots = |config: &NetParams| {
+            let options =
+                mysql_async::Opts::from(connection_options(config, &credentials, true).unwrap());
+            !options.ssl_opts().unwrap().disable_built_in_roots()
+        };
+        assert!(uses_public_roots(&config));
+        config.tls_ca = Some("local-ca.pem".into());
+        assert!(!uses_public_roots(&config));
+    }
+
+    #[test]
+    fn oauth_limits_password_bytes_only_on_the_rsa_path() {
+        let mut config: NetParams = toml::from_str("host = 'localhost'").unwrap();
+        let mut credentials = Credentials {
+            user: "test".into(),
+            password: "a".repeat(85).into(),
+        };
+        assert!(connection_options(&config, &credentials, true).is_ok());
+        credentials.password = "é".repeat(43).into();
+        assert!(connection_options(&config, &credentials, true).is_err());
+        config.tls = true;
+        assert!(connection_options(&config, &credentials, true).is_ok());
+    }
+
+    #[test]
+    fn diagnostics_never_reflect_account_or_verifier_text() {
+        assert_eq!(
+            grant_violation(
+                "GRANT SELECT, INSERT, EXECUTE ON app.* TO user IDENTIFIED BY PASSWORD '*sentinel'"
+            )
+            .as_deref(),
+            Some("INSERT, EXECUTE")
+        );
+        for line in [
+            "GRANT ALL PRIVILEGES ON *.* TO user IDENTIFIED BY PASSWORD '*sentinel'",
+            "GRANT role TO user IDENTIFIED VIA ed25519 USING 'sentinel'",
+            "GRANT sentinel ON *.* TO user",
+            "GRANT SELECT ON db.* TO user IDENTIFIED BY PASSWORD '*sentinel' WITH GRANT OPTION",
+        ] {
+            assert!(
+                !grant_violation(line)
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("sentinel")
+            );
+        }
+    }
 
     #[test]
     fn allows_read_only_grants() {
@@ -403,15 +579,38 @@ mod tests {
     }
 
     #[test]
-    fn column_name_containing_on_cannot_hide_privileges() {
-        // The " on " inside the backquoted column name must not be mistaken for the ON
-        // clause; the UPDATE after it still has to be caught.
-        assert!(
-            grant_violation("GRANT SELECT (`a on b`), UPDATE (c) ON `app`.`t` TO `x`@`%`")
-                .is_some()
-        );
+    fn quoted_columns_do_not_change_the_privilege_list() {
+        for column in [
+            "`a on b`",
+            "`closing) on date`",
+            "`opening(, date`",
+            "`one``two) ON three`",
+            r#""one""two) ON three""#,
+            "`WITH GRANT OPTION`",
+        ] {
+            let select = format!("GRANT SELECT ({column}, c)");
+            let target = "ON `app`.`t` TO `x`@`%`";
+            assert_eq!(grant_violation(&format!("{select} {target}")), None);
+            assert_eq!(
+                grant_violation(&format!("{select}, UPDATE (c) {target}")).as_deref(),
+                Some("UPDATE")
+            );
+        }
+    }
 
-        // Same shape but genuinely read-only stays accepted.
-        assert!(grant_violation("GRANT SELECT (`a on b`, c) ON `app`.`t` TO `x`@`%`").is_none());
+    #[test]
+    fn malformed_column_lists_are_refused() {
+        for columns in [
+            "()",
+            "(`unclosed)",
+            "(a,)",
+            "(a(b))",
+            "(a))",
+            "(a) (b)",
+            "(a",
+        ] {
+            let line = format!("GRANT SELECT {columns} ON app.t TO ro");
+            assert!(grant_violation(&line).is_some(), "{columns}");
+        }
     }
 }

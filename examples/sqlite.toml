@@ -1,11 +1,13 @@
 # sql-mcp configuration: SQLite.
 # Copy to sql-mcp.toml and `chmod 600` it: sql-mcp refuses to start if this
-# file is group- or world-readable. (No password here, but the permission rule
-# applies to every config.)
+# file is group- or world-readable. (Perhaps no password here, but the
+# permission rule applies to every config.)
 #
 # The SQLite engine is compiled into the sql-mcp binary, so no server and no
-# sqlite install are needed. The network/TLS keys from the MariaDB/MySQL example
-# do not apply to this driver and are rejected as unknown.
+# sqlite install are needed. The network/TLS keys from the MariaDB/MySQL
+# example do not apply to this driver and are rejected as unknown - and so are
+# user/password keys under [stdio] and api keys, because sqlite has no
+# accounts. Exactly one transport section ([stdio] or [http]) must be present.
 
 [database]
 driver = "sqlite"
@@ -19,10 +21,10 @@ path = "./app.db"
 # Not needed for ":memory:".
 # create = true
 
-# Optional. When true, the file is opened read-only and ATTACH is disabled,
-# enforced below the SQL layer, so no statement can write or open a writable
-# second file. Can also be set with --read-only or SQL_MCP_MODE=ro; read-only
-# only ever tightens. (Contradicts create = true and ":memory:".)
+# Optional read-only FLOOR. When true, files are opened read-only and ATTACH is
+# disabled, enforced below the SQL layer, so no statement can write or open a
+# writable second file. Can also be set with --read-only or SQL_MCP_MODE=ro;
+# read-only only ever tightens. (Contradicts create = true and ":memory:".)
 # read_only = true
 
 # Optional output caps (0 disables one). Capped result sets carry
@@ -35,17 +37,73 @@ path = "./app.db"
 # max_cell_bytes = 16384       # default 16 KiB
 # max_response_bytes = 262144  # default 256 KiB
 
-# Serve MCP over streamable HTTP instead of stdio (for remote agents). HTTP
-# always requires a bearer token; there is no localhost exemption, since local
-# no-auth use is what stdio is for. Generate tokens with: openssl rand -hex 32.
-# Use tokens to give each agent its own revocable token. Bind beyond loopback
-# only behind TLS (reverse proxy) or a private network.
+# Serve a local agent over stdin/stdout. sqlite has no accounts, so this is
+# just the switch turning the transport on (read_only = true is the only key).
+[stdio]
+
+# --- OR serve remote agents over streamable HTTP (remove [stdio] above) ---
+#
+# HTTP always requires authentication; there is no localhost exemption, since
+# local no-auth use is what stdio is for. Two methods, combinable:
+#
+# Named api keys: each key is one agent, with its own revocable key and
+# optionally its own read_only (file-backed databases only). Generate keys
+# with: openssl rand -hex 32.
 # [http]
 # listen = "127.0.0.1:8650"
-# token = "change-me-to-a-long-random-token"
-# tokens = ["<token-for-agent-a>", "<token-for-agent-b>"]
+# trusted_proxy_headers = true # only with a trusted loopback proxy
 # max_sessions = 16
 # session_idle_timeout and eviction_grace cannot both be 0, or idle sessions
 # would never free their connection slot (startup error if both are 0).
 # session_idle_timeout = 28800  # 0 = unlimited
 # eviction_grace = 300          # 0 disables pressure eviction
+#
+# [http.api_key.claude]
+# key = "change-me-to-a-long-random-key"
+# read_only = true
+#
+# OAuth: MCP clients connect with no shared secret; users sign in on a page
+# sql-mcp hosts. sqlite has no account system, so the config is the password
+# authority: define each user as a table, with exactly one of password or
+# password_hash. Prefer the hash - sign-in passwords are human-chosen and
+# humans reuse passwords, so a leaked config should leak no reusable secret.
+# Generate one with: sql-mcp hash-password
+# (or: echo -n 'pw' | docker run --rm -i <image> hash-password).
+# The issuer must be https (TLS-terminating proxy in front) unless
+# insecure_http_loopback = true for local development.
+# [http.oauth]
+# issuer = "https://db-mcp.example.com"
+# insecure_http_loopback = true # dev only; issuer host and listen must be loopback
+# store = "/var/lib/sql-mcp/oauth-state.db"
+# access_token_ttl = 3600       # seconds, default 1 hour
+# refresh_token_ttl = 2592000   # seconds, default 30 days
+# session_lifetime = 0          # seconds; 0 (default) lets a client refresh
+#                               # indefinitely. Set it to cap how long one
+#                               # sign-in can be kept alive, e.g. 2592000.
+# require_resource = false      # RFC 8707: a `resource` naming another server is
+#                               # always refused; this also requires clients to
+#                               # send one at all.
+#
+# max_sign_ins = 1000           # live sign-ins in total
+# max_sign_ins_per_user = 10    # per account; oldest sign-in or rotation retires first
+#
+# [http.oauth.limits]           # abuse ceilings; all optional
+# clients = 100                 # registered clients (registration is open)
+# pending_ttl = 600             # seconds a sign-in form stays valid
+# sign_in_failures = 5          # per account, per 5 minutes
+# sign_in_per_peer = 20         # per minute
+# sign_in_global = 240
+# register_per_peer = 20
+# register_global = 240
+# authorize_per_peer = 300
+# authorize_global = 1200
+# token_per_peer = 120
+# token_global = 1200
+# password_hashes = 4           # concurrent argon2 verifications
+#
+# [http.oauth.users.alice]
+# password_hash = "$argon2id$..."   # from: sql-mcp hash-password
+# read_only = true                  # optional; file-backed databases only
+#
+# [http.oauth.users.bob]
+# password = "plaintext-works-too"  # warns at startup, prefer password_hash
