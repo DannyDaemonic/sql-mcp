@@ -1234,11 +1234,14 @@ fn predefined_role_violation(rolname: &str) -> Option<String> {
 /// `tls_ca` replaces them with the given PEM bundle; `tls_insecure` skips certificate and
 /// hostname verification entirely. config.rs has already rejected contradictory combinations.
 fn build_tls(config: &NetParams) -> Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder();
+    #[expect(deprecated, reason = "Use the same ring provider as the MySQL driver")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
     if config.tls_insecure {
         return Ok(builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert::default()))
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
             .with_no_client_auth());
     }
     let roots = if let Some(ca) = &config.tls_ca {
@@ -1255,14 +1258,6 @@ fn build_tls(config: &NetParams) -> Result<rustls::ClientConfig> {
 #[derive(Debug)]
 struct AcceptAnyServerCert {
     provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl Default for AcceptAnyServerCert {
-    fn default() -> Self {
-        Self {
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
-        }
-    }
 }
 
 impl ServerCertVerifier for AcceptAnyServerCert {

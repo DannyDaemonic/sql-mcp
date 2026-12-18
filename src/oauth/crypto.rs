@@ -12,8 +12,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::ChaCha20Poly1305;
+use chacha20poly1305::aead::{Aead, AeadInOut, KeyInit};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
@@ -29,18 +29,29 @@ use crate::config::Credentials;
 /// PasswordVerifier implementation from password-hash.
 pub(crate) struct WipingArgon2;
 
-impl argon2::PasswordHasher for WipingArgon2 {
-    type Params = argon2::Params;
-
-    fn hash_password_customized<'a>(
+impl argon2::PasswordHasher<argon2::PasswordHash> for WipingArgon2 {
+    fn hash_password_with_salt(
         &self,
         password: &[u8],
-        algorithm: Option<argon2::password_hash::Ident<'a>>,
-        version: Option<argon2::password_hash::Decimal>,
+        salt: &[u8],
+    ) -> argon2::password_hash::Result<argon2::PasswordHash> {
+        use argon2::CustomizedPasswordHasher;
+        self.hash_password_customized(password, salt, None, None, Default::default())
+    }
+}
+
+impl argon2::CustomizedPasswordHasher<argon2::PasswordHash> for WipingArgon2 {
+    type Params = argon2::Params;
+
+    fn hash_password_customized(
+        &self,
+        password: &[u8],
+        salt: &[u8],
+        algorithm: Option<&str>,
+        version: Option<u32>,
         params: Self::Params,
-        salt: impl Into<argon2::password_hash::Salt<'a>>,
-    ) -> argon2::password_hash::Result<argon2::password_hash::PasswordHash<'a>> {
-        use argon2::password_hash::{Output, ParamsString, PasswordHash, Salt};
+    ) -> argon2::password_hash::Result<argon2::PasswordHash> {
+        use argon2::password_hash::phc::{Output, ParamsString, PasswordHash, Salt};
         use argon2::{Algorithm, Argon2, Block, Params, Version};
         let algorithm = algorithm
             .map(Algorithm::try_from)
@@ -50,20 +61,16 @@ impl argon2::PasswordHasher for WipingArgon2 {
             .map(Version::try_from)
             .transpose()?
             .unwrap_or_default();
-        let salt = salt.into();
-        let mut decoded = [0; Salt::MAX_LENGTH];
-        let salt_bytes = salt.decode_b64(&mut decoded)?;
+        let salt = Salt::new(salt)?;
         let len = params.output_len().unwrap_or(Params::DEFAULT_OUTPUT_LEN);
         let engine = Argon2::new(algorithm, version, params);
-        let hash = Output::init_with(len, |output| {
-            let mut blocks = Zeroizing::new(vec![Block::default(); engine.params().block_count()]);
-            Ok(engine.hash_password_into_with_memory(
-                password,
-                salt_bytes,
-                output,
-                blocks.as_mut_slice(),
-            )?)
-        })?;
+        let mut output = Zeroizing::new([0u8; Output::MAX_LENGTH]);
+        let out = output
+            .get_mut(..len)
+            .ok_or(argon2::password_hash::Error::OutputSize)?;
+        let mut blocks = Zeroizing::new(vec![Block::default(); engine.params().block_count()]);
+        engine.hash_password_into_with_memory(password, &salt, out, blocks.as_mut_slice())?;
+        let hash = Output::new(out)?;
         Ok(PasswordHash {
             algorithm: algorithm.ident(),
             version: Some(version.into()),
@@ -176,10 +183,10 @@ fn derive_kek(token: &str, salt: &[u8], purpose: KekPurpose) -> Zeroizing<[u8; 3
 }
 
 fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(key.into());
     let nonce = random_bytes::<NONCE_LEN>();
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt((&nonce).into(), plaintext)
         .expect("ChaCha20-Poly1305 encryption is infallible for in-memory data");
     let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     blob.extend_from_slice(&nonce);
@@ -188,14 +195,13 @@ fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
 }
 
 fn open(key: &[u8; 32], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if blob.len() < NONCE_LEN {
+    let Some((nonce, ciphertext)) = blob.split_first_chunk::<NONCE_LEN>() else {
         bail!("ciphertext is too short to contain a nonce");
-    }
-    let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    };
+    let cipher = ChaCha20Poly1305::new(key.into());
     let mut plaintext = Zeroizing::new(ciphertext.to_vec());
     cipher
-        .decrypt_in_place(Nonce::from_slice(nonce), b"", &mut *plaintext)
+        .decrypt_in_place(nonce.into(), b"", &mut *plaintext)
         .map_err(|_| anyhow!("decryption failed: wrong key or tampered ciphertext"))?;
     Ok(plaintext)
 }
@@ -240,8 +246,8 @@ impl SigningKey {
     }
 
     fn mac(&self, payload: &str) -> Hmac<Sha256> {
-        let mut mac =
-            <Hmac<Sha256> as Mac>::new_from_slice(&*self.0).expect("HMAC accepts any key length");
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&*self.0)
+            .expect("HMAC accepts any key length");
         mac.update(payload.as_bytes());
         mac
     }
@@ -391,7 +397,7 @@ impl SqliteVerifier {
 
     /// Verify once at sign-in and return the fingerprint to seal in the grant.
     pub fn verify(&self, password: &str) -> Option<Zeroizing<[u8; 32]>> {
-        use argon2::{PasswordVerifier, password_hash::PasswordHash};
+        use argon2::{PasswordVerifier, password_hash::phc::PasswordHash};
         match self {
             Self::Password { .. } => {
                 let candidate = fingerprint(b"password:", password);
@@ -465,15 +471,14 @@ mod tests {
 
     #[test]
     fn wiping_workspace_preserves_imported_phc_settings() {
-        use argon2::password_hash::SaltString;
         use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
-        let salt = SaltString::encode_b64(b"salt-test").unwrap();
+        let salt = b"salt-test";
         let original = Argon2::new(
             Algorithm::Argon2id,
             Version::V0x10,
             Params::new(64, 3, 2, Some(24)).unwrap(),
         );
-        let hash = original.hash_password(b"correct", &salt).unwrap();
+        let hash = original.hash_password_with_salt(b"correct", salt).unwrap();
         assert!(WipingArgon2.verify_password(b"correct", &hash).is_ok());
         assert!(WipingArgon2.verify_password(b"wrong", &hash).is_err());
     }
@@ -604,13 +609,8 @@ mod tests {
 
     #[test]
     fn sqlite_grant_tracks_the_exact_argon2_entry() {
-        use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
-        let hash = || {
-            WipingArgon2
-                .hash_password(b"correct", &SaltString::generate(&mut OsRng))
-                .unwrap()
-                .to_string()
-        };
+        use argon2::password_hash::PasswordHasher;
+        let hash = || WipingArgon2.hash_password(b"correct").unwrap().to_string();
         let entry = hash();
         let verifier = SqliteVerifier::PasswordHash(entry.clone().into());
         assert!(verifier.verify("wrong").is_none());

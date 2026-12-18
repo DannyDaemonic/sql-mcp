@@ -1009,22 +1009,14 @@ const MAX_ARGON2_P_COST: u32 = 16;
 /// startup instead of locking the user out at sign-in.
 fn validate_password_hash(hash: &str) -> std::result::Result<(u32, u32, u32), String> {
     let parsed =
-        argon2::password_hash::PasswordHash::new(hash).map_err(|error| error.to_string())?;
+        argon2::password_hash::phc::PasswordHash::new(hash).map_err(|error| error.to_string())?;
     if parsed.algorithm.as_str() != "argon2id" {
         return Err("expected argon2id".into());
     }
     // Salt and output are optional in the PHC grammar, so a truncated hash
     // parses cleanly and then fails every sign-in. Reject it here instead.
-    let salt = parsed.salt.ok_or("no salt; the hash is truncated")?;
-    let mut salt_bytes = [0; argon2::password_hash::Salt::MAX_LENGTH];
-    let salt = salt
-        .decode_b64(&mut salt_bytes)
-        .map_err(|error| format!("invalid argon2 salt: {error}"))?;
-    if salt.len() < argon2::MIN_SALT_LEN {
-        return Err(format!(
-            "argon2 salt must decode to at least {} bytes",
-            argon2::MIN_SALT_LEN
-        ));
+    if parsed.salt.is_none() {
+        return Err("no salt; the hash is truncated".into());
     }
     if parsed.hash.is_none() {
         return Err("no hash output; the hash is truncated".into());
@@ -1997,9 +1989,9 @@ password_hash = "$sentinel-secret"
         };
 
         let hash = {
-            use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+            use argon2::password_hash::PasswordHasher;
             argon2::Argon2::default()
-                .hash_password(b"pw", &SaltString::generate(&mut OsRng))
+                .hash_password(b"pw")
                 .unwrap()
                 .to_string()
         };
@@ -2084,8 +2076,7 @@ password_hash = "$sentinel-secret"
         );
         assert!(err.contains("truncated"), "{err}");
 
-        // The PHC parser accepts a salt with enough encoded characters to
-        // parse but fewer decoded bytes than Argon2 can use.
+        // The PHC parser rejects salts shorter than eight decoded bytes.
         let short_salt = hash.split('$').nth(4).unwrap();
         let err = format!(
             "{:#}",
@@ -2095,10 +2086,7 @@ password_hash = "$sentinel-secret"
             ))
             .unwrap_err()
         );
-        assert!(
-            err.contains("salt must decode to at least 8 bytes"),
-            "{err}"
-        );
+        assert!(err.contains("salt too short"), "{err}");
 
         // A version argon2 cannot use parses and carries a full salt and output,
         // but verifies against nothing.

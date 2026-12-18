@@ -27,6 +27,7 @@ struct Binding {
     principal: PrincipalKey,
     read_only: bool,
     transport: CancellationToken,
+    sql: CancellationToken,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -40,6 +41,7 @@ impl Binding {
 
 impl Drop for Binding {
     fn drop(&mut self) {
+        self.sql.cancel();
         self.transport.cancel();
     }
 }
@@ -50,6 +52,7 @@ pub(super) struct Initialization {
     identity: Identity,
     slot: Cell<Option<OwnedSemaphorePermit>>,
     cancel: OnceCell<CancellationToken>,
+    sql: CancellationToken,
 }
 
 impl Initialization {
@@ -69,22 +72,22 @@ impl Initialization {
 impl Drop for Initialization {
     fn drop(&mut self) {
         if let Some(token) = self.cancel.get() {
+            self.sql.cancel();
             token.cancel();
         }
     }
 }
 
 tokio::task_local! {
-    // rmcp creates the transport and then calls the SQL service factory in
-    // the same initialize request. Only that request may create a session.
+    // rmcp calls the SQL service factory before creating the transport.
+    // Reserve SQL cancellation up front and bind it to the worker below.
     static INITIALIZING: Initialization;
 }
 
 pub(crate) fn current_session() -> Option<(Identity, CancellationToken)> {
     INITIALIZING
-        .try_with(|init| Some((init.identity.clone(), init.cancel.get()?.clone())))
+        .try_with(|init| (init.identity.clone(), init.sql.clone()))
         .ok()
-        .flatten()
 }
 
 pub(super) enum OwnerCheck {
@@ -129,6 +132,7 @@ impl OwnedSessions {
             identity,
             slot: Cell::new(Some(slot)),
             cancel: OnceCell::new(),
+            sql: CancellationToken::new(),
         };
         // Keep cancellation armed through the caller's final grant check.
         let mut scoped = std::pin::pin!(INITIALIZING.scope(init, request));
@@ -200,6 +204,8 @@ impl OwnedSessions {
 /// call or later batch statement can start during that drain.
 pub(super) struct OwnedTransport {
     worker: SessionTransport,
+    idle_timeout: Option<Duration>,
+    sql: CancellationToken,
 }
 
 impl Transport<RoleServer> for OwnedTransport {
@@ -213,8 +219,17 @@ impl Transport<RoleServer> for OwnedTransport {
     }
 
     async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
-        let message = self.worker.receive().await;
+        // rmcp 3 suspends its idle timer while a client awaits a response.
+        // Keep enforcing our MCP inactivity limit during blocked SQL as well.
+        let message = match self.idle_timeout {
+            Some(limit) => tokio::time::timeout(limit, self.worker.receive())
+                .await
+                .ok()
+                .flatten(),
+            None => self.worker.receive().await,
+        };
         if message.is_none() {
+            self.sql.cancel();
             self.worker.cancel_token().cancel();
         }
         message
@@ -272,8 +287,9 @@ impl SessionManager for OwnedSessions {
                 SessionError::Io(std::io::Error::other("missing MCP session reservation"))
             })?;
         let (id, transport) = self.local.create_session().await?;
-        INITIALIZING.with(|init| {
+        let sql = INITIALIZING.with(|init| {
             init.cancel.get_or_init(|| transport.cancel_token());
+            init.sql.clone()
         });
         self.bindings.lock().unwrap().insert(
             id.clone(),
@@ -281,10 +297,18 @@ impl SessionManager for OwnedSessions {
                 principal,
                 read_only,
                 transport: transport.cancel_token(),
+                sql: sql.clone(),
                 _slot: slot,
             },
         );
-        Ok((id, OwnedTransport { worker: transport }))
+        Ok((
+            id,
+            OwnedTransport {
+                worker: transport,
+                idle_timeout: self.local.session_config.keep_alive,
+                sql,
+            },
+        ))
     }
 
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
@@ -430,7 +454,10 @@ mod tests {
         assert!(sessions.has_session(&id).await.unwrap());
         // The client disconnects while the final grant check is pending.
         // The independently spawned rmcp worker has no idle timeout.
+        let sql = pending.1.sql.clone();
+        assert!(!sql.is_cancelled());
         drop(pending);
+        assert!(sql.is_cancelled());
         let _slot = tokio::time::timeout(Duration::from_secs(2), sessions.slots.acquire())
             .await
             .expect("abandoned MCP session still owns the permit")
@@ -469,12 +496,14 @@ mod tests {
                 .is_none()
         );
         assert!(!transport.worker.cancel_token().is_cancelled());
+        assert!(!transport.sql.is_cancelled());
         assert!(matches!(
             sessions.owner_check(&id, &creator),
             OwnerCheck::Match
         ));
         sessions.close_session(&id).await.unwrap();
         assert!(transport.worker.cancel_token().is_cancelled());
+        assert!(transport.sql.is_cancelled());
         assert!(matches!(
             sessions.owner_check(&id, &creator),
             OwnerCheck::Unknown

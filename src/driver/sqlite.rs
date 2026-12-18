@@ -72,7 +72,7 @@ impl SqliteDriver {
                 format!("database {}", config.path.display()),
             ),
         };
-        let conn = Connection::open_with_flags(target, flags)
+        let mut conn = Connection::open_with_flags(target, flags)
             .with_context(|| format!("failed to open {target_name}"))?;
 
         // Plain VACUUM compiles an internal ATTACH of an anonymous database
@@ -221,7 +221,7 @@ fn run_batch(
             continue;
         }
 
-        let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
         let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
         let mut truncated = false;
         let column_count = columns.len();
@@ -381,7 +381,7 @@ mod tests {
             ("INSERT INTO t VALUES (1); SELECT * FROM missing", true),
         ] {
             let driver = memory_driver();
-            let conn = driver.conn.lock().await;
+            let mut conn = driver.conn.lock().await;
             conn.execute_batch("CREATE TABLE t(n)").unwrap();
             // Cancel while the first INSERT is running.
             let cancel = CancellationToken::new();

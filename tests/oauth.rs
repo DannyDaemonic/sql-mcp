@@ -2167,9 +2167,9 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
     let alice_hash = hash_password_via_binary("alices-password").await?;
     // Imported hashes can encode an empty password even though our CLI
     // refuses to generate one.
-    use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+    use argon2::password_hash::PasswordHasher;
     let empty_hash = argon2::Argon2::default()
-        .hash_password(b"", &SaltString::generate(&mut OsRng))
+        .hash_password(b"")
         .unwrap()
         .to_string();
     let config = write_cfg(

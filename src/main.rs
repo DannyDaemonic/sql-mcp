@@ -121,10 +121,10 @@ impl SqlServer {
                 let json = serde_json::to_string(&output).unwrap_or_else(|e| {
                     format!("{{\"error\":\"failed to serialize result: {e}\"}}")
                 });
-                Ok(CallToolResult::success(vec![Content::text(json)]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(json)]))
             }
 
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(format!(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                 "SQL error: {e}"
             ))])),
         }
@@ -168,13 +168,13 @@ impl SqlServer {
 }
 
 impl ServerHandler for SqlServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mode = if self.read_only {
             " Read-only mode is enabled."
         } else {
             ""
         };
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
             .with_instructions(format!(
                 "Runs SQL against a {} database via the tool `sql_exec`. \
@@ -189,7 +189,7 @@ impl ServerHandler for SqlServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         self.tool_router
             .call(ToolCallContext::new(self, request, context))
             .await
@@ -251,7 +251,7 @@ async fn validate_principal(
 /// EOF (scriptable: `echo -n 'pw' | sql-mcp hash-password`, one trailing
 /// newline forgiven); a terminal gets an echo-off prompt with confirmation.
 fn hash_password() -> Result<()> {
-    use argon2::password_hash::{PasswordHasher, SaltString, rand_core::OsRng};
+    use argon2::password_hash::PasswordHasher;
     use std::io::{IsTerminal, Read};
 
     // Prompts go to stderr: stdout carries only the hash, so
@@ -288,9 +288,8 @@ fn hash_password() -> Result<()> {
         anyhow::bail!("password is empty");
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let hash = oauth::crypto::WipingArgon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|error| anyhow::anyhow!("hashing failed: {error}"))?;
     drop(password);
     println!("{hash}");
@@ -490,6 +489,7 @@ mod tests {
         lock: Mutex<()>,
         first_entered: Notify,
         release_first: Notify,
+        cancelled: Notify,
         executed: StdMutex<Vec<String>>,
     }
 
@@ -519,7 +519,10 @@ mod tests {
         ) -> Result<QueryOutput> {
             let _guard = tokio::select! {
                 biased;
-                error = access.cancelled() => return Err(error),
+                error = access.cancelled() => {
+                    self.cancelled.notify_one();
+                    return Err(error);
+                },
                 guard = self.lock.lock() => guard,
             };
             self.executed.lock().unwrap().push(sql.to_owned());
@@ -540,6 +543,7 @@ mod tests {
             lock: Mutex::new(()),
             first_entered: Notify::new(),
             release_first: Notify::new(),
+            cancelled: Notify::new(),
             executed: StdMutex::default(),
         });
         let limits = Limits {
@@ -647,22 +651,14 @@ mod tests {
         )
         .await?;
 
-        // Call 2 must error out immediately while Call 1 is still holding the lock.
-        let cancelled_line =
-            tokio::time::timeout(std::time::Duration::from_secs(2), client_lines.next_line())
-                .await
-                .context("waiting for cancelled call response")??
-                .unwrap();
-        let cancelled_msg: serde_json::Value = serde_json::from_str(&cancelled_line)?;
-        assert_eq!(cancelled_msg["id"], 3);
-        assert_eq!(cancelled_msg["result"]["isError"], true);
-        assert!(
-            cancelled_msg["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("cancelled"),
-            "{cancelled_msg}"
-        );
+        // rmcp drops replies to cancelled requests. Observe cancellation in
+        // the driver while the first call still holds the connection lock.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            driver.cancelled.notified(),
+        )
+        .await
+        .context("waiting for queued SQL to stop")?;
 
         // Release Call 1 and verify Call 2 never ran, while a follow-up Call 3 succeeds.
         driver.release_first.notify_one();
