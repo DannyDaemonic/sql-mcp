@@ -3,7 +3,9 @@ mod driver;
 mod http;
 mod oauth;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -11,7 +13,7 @@ use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
 use rmcp::service::RequestContext;
-use rmcp::transport::stdio;
+use rmcp::transport::{async_rw::AsyncRwTransport, stdio};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_router,
 };
@@ -27,11 +29,25 @@ struct SqlExecArgs {
     sql: String,
 }
 
+#[derive(Clone, Copy)]
+struct ServerLimits {
+    max_request_bytes: Option<NonZeroUsize>,
+    request_body_timeout: Option<Duration>,
+    output: Limits,
+}
+
+impl ServerLimits {
+    // Both rmcp transports take a byte count even when the cap is disabled.
+    fn request_byte_limit(self) -> usize {
+        self.max_request_bytes.map_or(usize::MAX, NonZeroUsize::get)
+    }
+}
+
 #[derive(Clone)]
 pub struct SqlServer {
     driver: Arc<dyn Driver>,
     read_only: bool,
-    limits: Limits,
+    limits: ServerLimits,
     tool_router: ToolRouter<Self>,
     access: SessionAccess,
 }
@@ -40,11 +56,11 @@ pub struct SqlServer {
 pub struct SqlServerFactory {
     driver: Arc<DriverFactory>,
     pool: Arc<ConnectionPool>,
-    limits: Limits,
+    limits: ServerLimits,
 }
 
 impl SqlServerFactory {
-    fn new(driver: Arc<DriverFactory>, pool: Arc<ConnectionPool>, limits: Limits) -> Self {
+    fn new(driver: Arc<DriverFactory>, pool: Arc<ConnectionPool>, limits: ServerLimits) -> Self {
         Self {
             driver,
             pool,
@@ -96,7 +112,7 @@ impl SqlServer {
     fn new(
         driver: Arc<dyn Driver>,
         read_only: bool,
-        limits: Limits,
+        limits: ServerLimits,
         access: SessionAccess,
     ) -> Self {
         Self {
@@ -116,7 +132,11 @@ impl SqlServer {
     ) -> Result<CallToolResult, McpError> {
         let mut access = self.access.for_request(context.ct);
         access.login = context.extensions.get::<http::RequestLogin>().cloned();
-        match self.driver.exec(&args.sql, self.limits, &access).await {
+        match self
+            .driver
+            .exec(&args.sql, self.limits.output, &access)
+            .await
+        {
             Ok(output) => {
                 let json = serde_json::to_string(&output).unwrap_or_else(|e| {
                     format!("{{\"error\":\"failed to serialize result: {e}\"}}")
@@ -132,35 +152,44 @@ impl SqlServer {
 
     fn tool_description(&self) -> String {
         let mut caps = Vec::new();
-        if self.limits.max_rows != 0 {
-            caps.push(format!("{} rows per result set", self.limits.max_rows));
-        }
-        if self.limits.max_cell_bytes != 0 {
+        if let Some(bytes) = self.limits.max_request_bytes {
             caps.push(format!(
-                "{} bytes per value (cut values end in \u{2026}[truncated; N bytes total])",
-                self.limits.max_cell_bytes
+                "{bytes} bytes per serialized request including JSON overhead"
             ));
         }
-        if self.limits.max_response_bytes != 0 {
-            caps.push(format!(
-                "~{} bytes per response",
-                self.limits.max_response_bytes
-            ));
+        if let Some(timeout) = self.limits.request_body_timeout {
+            let seconds = timeout.as_secs();
+            let unit = if seconds == 1 { "second" } else { "seconds" };
+            caps.push(format!("{seconds} {unit} to upload a request"));
         }
-        let caps = if caps.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " Limits: {}; truncated results include \"truncated\": true; cut strings \
-                 end in \u{2026}[truncated; N bytes total].",
-                caps.join(", ")
-            )
-        };
+        let output = self.limits.output;
+        if output.max_rows != 0 {
+            caps.push(format!("{} rows per result set", output.max_rows));
+        }
+        if output.max_cell_bytes != 0 {
+            caps.push(format!("{} bytes per value", output.max_cell_bytes));
+        }
+        if output.max_response_bytes != 0 {
+            caps.push(format!("~{} bytes per response", output.max_response_bytes));
+        }
+        let mut notes = String::new();
+        if !caps.is_empty() {
+            notes.push_str(&format!(" Limits: {}.", caps.join(", ")));
+        }
+        if self.limits.max_request_bytes.is_some() {
+            notes.push_str(" Database-specific limits may be lower.");
+        }
+        if output.max_rows != 0 || output.max_response_bytes != 0 {
+            notes.push_str(" Truncated result sets include \"truncated\": true.");
+        }
+        if output.max_cell_bytes != 0 {
+            notes.push_str(" Cut strings end in \u{2026}[truncated; N bytes total].");
+        }
         format!(
             "Run SQL against the configured {} database. Multiple statements are allowed. \
              Returns JSON: {{\"result_sets\": [...]}}; each entry is {{columns, rows}} \
              or {{rows_affected, last_insert_id}}. Later statement errors are returned \
-             as \"error\" with earlier results.{}{caps}.",
+             as \"error\" with earlier results.{}{notes}",
             self.driver.name(),
             self.driver.exec_notes(),
         )
@@ -310,10 +339,17 @@ async fn main() -> Result<()> {
     let config = config::load()?;
 
     let database = config.database;
-    let limits = Limits {
-        max_rows: database.max_rows,
-        max_cell_bytes: database.max_cell_bytes,
-        max_response_bytes: database.max_response_bytes,
+    let limits = ServerLimits {
+        max_request_bytes: NonZeroUsize::new(database.max_request_bytes),
+        request_body_timeout: match &config.transport {
+            Transport::Stdio(_) => None,
+            Transport::Http(http) => Some(http.request_body_timeout),
+        },
+        output: Limits {
+            max_rows: database.max_rows,
+            max_cell_bytes: database.max_cell_bytes,
+            max_response_bytes: database.max_response_bytes,
+        },
     };
     let factory = Arc::new(DriverFactory::new(database.backend));
 
@@ -325,7 +361,7 @@ async fn main() -> Result<()> {
         }
     };
     eprintln!(
-        "[sql-mcp] serving sql_exec for {} over {}{} (caps: {} rows/set, {} bytes/value, {} bytes/response).",
+        "[sql-mcp] serving sql_exec for {} over {}{} (caps: {} bytes/request, {} rows/set, {} bytes/value, {} bytes/response).",
         factory.name(),
         match &config.transport {
             Transport::Stdio(_) => "stdio",
@@ -336,9 +372,10 @@ async fn main() -> Result<()> {
         } else {
             ""
         },
-        cap(limits.max_rows),
-        cap(limits.max_cell_bytes),
-        cap(limits.max_response_bytes),
+        cap(database.max_request_bytes as u64),
+        cap(limits.output.max_rows),
+        cap(limits.output.max_cell_bytes),
+        cap(limits.output.max_response_bytes),
     );
 
     match config.transport {
@@ -352,8 +389,11 @@ async fn main() -> Result<()> {
             .await?;
             let driver = factory.stdio_session(driver, config.credentials, config.read_only)?;
             let server = SqlServer::new(driver, config.read_only, limits, SessionAccess::default());
+            let (input, output) = stdio();
+            let transport = AsyncRwTransport::new_server(input, output)
+                .with_max_line_length(limits.request_byte_limit());
             let service = server
-                .serve(stdio())
+                .serve(transport)
                 .await
                 .context("failed to start MCP server")?;
             service.waiting().await?;
@@ -546,10 +586,14 @@ mod tests {
             cancelled: Notify::new(),
             executed: StdMutex::default(),
         });
-        let limits = Limits {
-            max_rows: 0,
-            max_cell_bytes: 0,
-            max_response_bytes: 0,
+        let limits = ServerLimits {
+            max_request_bytes: None,
+            request_body_timeout: None,
+            output: Limits {
+                max_rows: 0,
+                max_cell_bytes: 0,
+                max_response_bytes: 0,
+            },
         };
         let server = SqlServer::new(
             Arc::clone(&driver) as Arc<dyn Driver>,

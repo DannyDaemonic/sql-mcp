@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Collected, Full, LengthLimitError, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
@@ -32,6 +32,7 @@ const SESSION_ID_HEADER: &str = "mcp-session-id";
 const JSON_MIME_TYPE: &str = "application/json";
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
 const MAX_NO_SESSION_POST_BYTES: usize = 64 * 1024;
+pub(crate) const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
 const X_REAL_IP: &str = "x-real-ip";
 
@@ -196,10 +197,16 @@ pub async fn serve(
         http.max_sessions,
     ));
     let session_oauth = oauth.clone();
+    let max_request_bytes = servers.limits.request_byte_limit();
+    let request_body_timeout = http.request_body_timeout;
     let service = StreamableHttpService::new(
         move || servers.new_session(session_oauth.as_deref()),
         Arc::clone(&sessions),
-        StreamableHttpServerConfig::default().disable_allowed_hosts(),
+        // rmcp has one cap for both phases. The HTTP reader enforces each
+        // phase's own limit, even if a session cap is smaller than 64 KiB.
+        StreamableHttpServerConfig::default()
+            .disable_allowed_hosts()
+            .with_max_request_body_bytes(max_request_bytes.max(MAX_NO_SESSION_POST_BYTES)),
     );
 
     if let Some(runtime) = &oauth {
@@ -207,7 +214,7 @@ pub async fn serve(
     }
     eprintln!(
         "[sql-mcp] http listening on http://{local} ({} api key{}{}; {} database \
-         sessions; {} MCP idle timeout; {} eviction grace).",
+         sessions; {}s request body timeout; {} MCP idle timeout; {} eviction grace).",
         auth.api_keys.len(),
         if auth.api_keys.len() == 1 { "" } else { "s" },
         if oauth.is_some() {
@@ -216,6 +223,7 @@ pub async fn serve(
             ""
         },
         http.max_sessions,
+        request_body_timeout.as_secs(),
         http.session_idle_timeout
             .map(|duration| format!("{}s", duration.as_secs()))
             .unwrap_or_else(|| "unlimited".to_string()),
@@ -310,7 +318,14 @@ pub async fn serve(
                     }
 
                     let initializing = session_id.is_none();
-                    let mut request = match receive_mcp_post(request, initializing).await {
+                    let mut request = match receive_mcp_post(
+                        request,
+                        initializing,
+                        max_request_bytes,
+                        request_body_timeout,
+                    )
+                    .await
+                    {
                         Ok(request) => request,
                         Err(response) => return Ok(response),
                     };
@@ -479,9 +494,18 @@ fn real_ip(headers: &http::HeaderMap) -> Option<IpAddr> {
 pub(crate) async fn collect_body(
     body: Incoming,
     limit: usize,
+    timeout: Duration,
 ) -> Result<Collected<Bytes>, endpoints::HttpResponse> {
+    // Reject a known oversize body before polling it triggers 100 Continue.
+    // Limited also checks each frame for clients using chunked transfer.
+    if body.size_hint().lower() > limit as u64 {
+        return Err(plain_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+        ));
+    }
     let read = Limited::new(body, limit).collect();
-    match tokio::time::timeout(Duration::from_secs(30), read).await {
+    match tokio::time::timeout(timeout, read).await {
         Err(_) => Err(plain_error(
             StatusCode::REQUEST_TIMEOUT,
             "request body timed out",
@@ -501,6 +525,8 @@ pub(crate) async fn collect_body(
 async fn receive_mcp_post(
     request: Request<Incoming>,
     initializing: bool,
+    max_request_bytes: usize,
+    request_body_timeout: Duration,
 ) -> Result<Request<BoxBody<Bytes, Infallible>>, endpoints::HttpResponse> {
     // Match rmcp's POST checks before polling Incoming. Polling would
     // invite an Expect: 100-continue client to upload even a rejected body.
@@ -529,12 +555,12 @@ async fn receive_mcp_post(
     }
     let (parts, body) = request.into_parts();
     // Keep the existing initialization cap separate from SQL payloads.
-    let limit = if initializing {
-        MAX_NO_SESSION_POST_BYTES
+    let (limit, timeout) = if initializing {
+        (MAX_NO_SESSION_POST_BYTES, SHORT_BODY_TIMEOUT)
     } else {
-        usize::MAX
+        (max_request_bytes, request_body_timeout)
     };
-    let body = collect_body(body, limit).await?;
+    let body = collect_body(body, limit, timeout).await?;
     if !initializing {
         return Ok(Request::from_parts(parts, body.boxed()));
     }

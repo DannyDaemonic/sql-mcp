@@ -721,6 +721,17 @@ pub fn initialize_request() -> Value {
     })
 }
 
+/// Pad a valid call to an exact JSON byte count, excluding any line ending.
+pub fn sized_sql_call(id: u64, bytes: usize) -> Value {
+    let mut call = json!({
+        "jsonrpc":"2.0", "id":id, "method":"tools/call",
+        "params":{"name":"sql_exec","arguments":{"sql":"SELECT 42"}}
+    });
+    let padding = bytes - call.to_string().len();
+    call["params"]["arguments"]["sql"] = json!(format!("SELECT 42{}", " ".repeat(padding)));
+    call
+}
+
 pub fn tool_text(response: &Value) -> String {
     response
         .pointer("/result/content")

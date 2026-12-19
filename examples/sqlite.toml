@@ -27,6 +27,10 @@ path = "./app.db"
 # read-only only ever tightens. (Contradicts create = true and ":memory:".)
 # read_only = true
 
+# Maximum bytes per stdio line or HTTP request body after initialization.
+# Includes JSON overhead and the stdio line ending. Set to 0 for unlimited.
+# max_request_bytes = 67108864  # default 64 MiB
+
 # Optional output caps (0 disables one). Capped result sets carry
 # "truncated": true and capped values end in an in-band truncation marker, so
 # the model knows to narrow with LIMIT/SUBSTRING. They protect server memory
@@ -53,6 +57,7 @@ path = "./app.db"
 # listen = "127.0.0.1:8650"
 # trusted_proxy_headers = true # only with a trusted loopback proxy
 # max_sessions = 16
+# request_body_timeout = 120   # seconds per MCP upload after initialization, minimum 1
 # session_idle_timeout and eviction_grace cannot both be 0, or idle sessions
 # would never free their connection slot (startup error if both are 0).
 # session_idle_timeout = 28800  # 0 = unlimited

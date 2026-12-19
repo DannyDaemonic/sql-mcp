@@ -26,14 +26,29 @@ a key or OAuth, use [stdio](../README.md#configure).
   including the port. The sign-in form uses the same check. With API keys
   alone, sql-mcp accepts the listener origin and, on loopback, `localhost`.
   Native clients may omit `Origin`.
-- Clients have 30 seconds to send the request body. An OAuth access token
-  must still be valid when the complete MCP request arrives.
 
 Enable `trusted_proxy_headers = true` under `[http]` only when every connection
 comes from a trusted proxy. This requires a loopback listener. OAuth rate limits
 then use the last `X-Forwarded-For` address or `X-Real-IP` in place of the
 proxy's TCP address. Configure the proxy to append the observed peer to
 `X-Forwarded-For` and overwrite or strip `X-Real-IP` on every request.
+
+## Request limits
+
+After initialization, `[database] max_request_bytes` limits each MCP POST
+body to 64 MiB by default, including the JSON envelope and escaping.
+Set it to `0` to disable this cap. The server returns HTTP 413 if the
+declared size exceeds the cap or a chunked upload crosses it.
+
+`[http] request_body_timeout` allows 120 seconds by default to receive
+the entire body of each such request. Set it to a positive number of
+seconds. A stalled or slow upload that exceeds this deadline gets HTTP
+408. The deadline ends before SQL execution. An OAuth access token must
+still be valid when the complete MCP request arrives.
+
+Initialization and OAuth bodies keep separate limits of 64 KiB and
+30 seconds. Clients have 30 seconds to send HTTP headers. Check your
+reverse proxy's body size and timeout settings when allowing large uploads.
 
 ## Sessions and capacity
 

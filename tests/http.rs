@@ -17,12 +17,128 @@ use tokio::time::timeout;
 mod common;
 use common::{
     HttpServer, bearer_mcp_initialize, bearer_mcp_post, bearer_mcp_sql, ensure_refused,
-    initialize_request, response_payload, startup_with_config, tool_is_error, tool_text, write_cfg,
+    initialize_request, response_payload, sized_sql_call, startup_with_config, tool_is_error,
+    tool_text, write_cfg,
 };
 
 const TOKEN_A: &str = "test-token-aaaaaaaaaaaaaaaaaaaaaaaa";
 const TOKEN_B: &str = "test-token-bbbbbbbbbbbbbbbbbbbbbbbb";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+// Read the first status line without finishing the upload. This also
+// catches an unwanted 100 Continue before a header-based rejection.
+async fn assert_first_status(
+    url: &str,
+    session: &str,
+    headers_and_body: &str,
+    status: u16,
+) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let addr = url.strip_prefix("http://").context("loopback HTTP URL")?;
+    let mut socket = tokio::net::TcpStream::connect(addr).await?;
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN_A}\r\n\
+         Mcp-Session-Id: {session}\r\n{headers_and_body}"
+    );
+    socket.write_all(request.as_bytes()).await?;
+    let mut first_line = String::new();
+    timeout(
+        Duration::from_secs(5),
+        BufReader::new(socket).read_line(&mut first_line),
+    )
+    .await??;
+    ensure!(
+        first_line.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{first_line}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_request_limits() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let config = write_cfg(
+        tmp.path(),
+        "http-limits.toml",
+        &format!(
+            "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\nmax_request_bytes = 128\n\
+             [http]\nlisten = \"127.0.0.1:0\"\nrequest_body_timeout = 1\n\
+             [http.api_key.a]\nkey = \"{TOKEN_A}\"\n"
+        ),
+        0o600,
+    )?;
+    let mut server = HttpServer::start(&config).await?;
+    let client = reqwest::Client::new();
+    // The initialization handshake has its own independent 64 KiB cap.
+    ensure!(initialize_request().to_string().len() > 128);
+    let session = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
+    let post =
+        |body: Value| bearer_mcp_post(&client, &server.url, TOKEN_A, Some(&session), &body).send();
+    let tools = post(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await?;
+    let tools = response_payload(tools, 2).await?;
+    let description = tools["result"]["tools"][0]["description"].as_str().unwrap();
+    ensure!(description.contains("128 bytes per serialized request"));
+    ensure!(description.contains("1 second to upload a request"));
+    ensure!(server.startup_log.contains("1s request body timeout"));
+
+    // Reject an oversize declaration, count chunks and time out a stalled body.
+    for (framing, status) in [
+        (
+            "Content-Length: 129\r\nExpect: 100-continue\r\n\r\n".to_owned(),
+            413,
+        ),
+        (
+            format!(
+                "Transfer-Encoding: chunked\r\n\r\n80\r\n{}\r\n1\r\nx\r\n",
+                "x".repeat(128)
+            ),
+            413,
+        ),
+        ("Content-Length: 128\r\n\r\n{".to_owned(), 408),
+    ] {
+        let headers = format!(
+            "Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n{framing}"
+        );
+        assert_first_status(&server.url, &session, &headers, status).await?;
+    }
+    let rejected = post(sized_sql_call(3, 129)).await?;
+    ensure!(rejected.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    let accepted = response_payload(post(sized_sql_call(4, 128)).await?, 4).await?;
+    ensure!(tool_text(&accepted).contains("[[42]]"), "{accepted}");
+    server.stop().await
+}
+
+#[tokio::test]
+async fn http_overrides_rmcp_body_limit() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let client = reqwest::Client::new();
+    // Exercise both the default and the opt-out above rmcp's 4 MiB default.
+    let call = sized_sql_call(2, 4 * 1024 * 1024 + 1);
+    for setting in ["", "max_request_bytes = 0"] {
+        let config = write_cfg(
+            tmp.path(),
+            "large.toml",
+            &format!(
+                "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\n{setting}\n\
+                 [http]\nlisten = \"127.0.0.1:0\"\n\
+                 [http.api_key.a]\nkey = \"{TOKEN_A}\"\n"
+            ),
+            0o600,
+        )?;
+        let mut server = HttpServer::start(&config).await?;
+        let session = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
+        let res = bearer_mcp_post(&client, &server.url, TOKEN_A, Some(&session), &call)
+            .send()
+            .await?;
+        ensure!(res.status().is_success(), "large call: {}", res.status());
+        let result = response_payload(res, 2).await?;
+        ensure!(tool_text(&result).contains("[[42]]"), "{result}");
+        server.stop().await?;
+    }
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_suite() -> Result<()> {
@@ -343,32 +459,15 @@ async fn test_session_isolation(client: &reqwest::Client, url: &str) -> Result<(
 }
 
 async fn test_mcp_post_headers(url: &str, session: &str) -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    // A client waiting for 100 Continue must receive a final rejection
-    // before it sends any part of a potentially large SQL body.
-    let addr = url.strip_prefix("http://").context("loopback HTTP URL")?;
     for (accept, content_type, status) in [
         ("application/json", "application/json", 406),
         ("application/json, text/event-stream", "text/plain", 415),
     ] {
-        let mut socket = tokio::net::TcpStream::connect(addr).await?;
         let headers = format!(
-            "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN_A}\r\n\
-             Mcp-Session-Id: {session}\r\nContent-Type: {content_type}\r\n\
+            "Content-Type: {content_type}\r\n\
              Accept: {accept}\r\nExpect: 100-continue\r\nContent-Length: 1000000\r\n\r\n"
         );
-        socket.write_all(headers.as_bytes()).await?;
-        let mut first_line = String::new();
-        timeout(
-            HTTP_TIMEOUT,
-            BufReader::new(socket).read_line(&mut first_line),
-        )
-        .await??;
-        ensure!(
-            first_line.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{first_line}"
-        );
+        assert_first_status(url, session, &headers, status).await?;
     }
     Ok(())
 }

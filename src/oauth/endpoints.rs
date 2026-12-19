@@ -1590,7 +1590,12 @@ fn redirect_display_host(redirect_uri: &str) -> String {
 async fn read_body(
     request: Request<Incoming>,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, HttpResponse> {
-    let body = crate::http::collect_body(request.into_body(), MAX_BODY_BYTES).await?;
+    let body = crate::http::collect_body(
+        request.into_body(),
+        MAX_BODY_BYTES,
+        crate::http::SHORT_BODY_TIMEOUT,
+    )
+    .await?;
     // Avoid an intermediate coalesced Bytes allocation for segmented forms.
     use bytes::Buf;
     let mut buf = body.aggregate();

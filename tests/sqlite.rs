@@ -13,6 +13,33 @@ use tempfile::TempDir;
 mod common;
 use common::*;
 
+#[tokio::test]
+async fn stdio_request_limit() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let config = write_cfg(
+        tmp.path(),
+        "stdio-limit.toml",
+        "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\nmax_request_bytes = 512\n[stdio]\n",
+        0o600,
+    )?;
+    let mut mcp = McpSession::start(&config).await?;
+    let tools = mcp.tools_list().await?;
+    let description = tools["result"]["tools"][0]["description"].as_str().unwrap();
+    ensure!(description.contains("512 bytes per serialized request"));
+    ensure!(!description.contains("upload"));
+
+    // rmcp counts the newline. A rejected line must not end the session.
+    let rejected = mcp.request(sized_sql_call(3, 512)).await?;
+    ensure!(
+        rejected["id"] == 3 && rejected["error"]["code"] == -32600,
+        "{rejected}"
+    );
+    let accepted = mcp.request(sized_sql_call(4, 511)).await?;
+    ensure!(tool_text(&accepted).contains("[[42]]"), "{accepted}");
+    ensure!(mcp.close().await?.contains("512 bytes/request"));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_suite() -> Result<()> {
     let tmp = TempDir::new().context("create sqlite-test tempdir")?;
@@ -141,6 +168,7 @@ async fn test_description_and_banner(cfg: &Configs) -> Result<()> {
         "sqlite",
         &[
             "configured sqlite database",
+            "67108864 bytes per serialized request",
             "1000 rows per result set",
             "Multiple statements",
             "0x",

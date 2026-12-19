@@ -48,6 +48,9 @@ pub struct DatabaseConfig {
     #[serde(default)]
     pub read_only: bool,
 
+    #[serde(default = "default_max_request_bytes")]
+    pub max_request_bytes: usize,
+
     #[serde(default = "default_max_rows")]
     pub max_rows: u64,
 
@@ -94,6 +97,7 @@ pub struct HttpConfig {
     pub api_keys: Vec<ApiKey>,
     pub oauth: Option<OAuthConfig>,
     pub max_sessions: usize,
+    pub request_body_timeout: Duration,
     pub session_idle_timeout: Option<Duration>,
     pub eviction_grace: Option<Duration>,
 }
@@ -313,6 +317,8 @@ struct HttpInput {
     trusted_proxy_headers: bool,
     #[serde(default = "default_max_sessions")]
     max_sessions: usize,
+    #[serde(default = "default_request_body_timeout")]
+    request_body_timeout: u64,
     #[serde(default = "default_session_idle_timeout")]
     session_idle_timeout: u64,
     #[serde(default = "default_eviction_grace")]
@@ -494,6 +500,9 @@ fn resolve_http(http: HttpInput, backend: &BackendConfig, floor: bool) -> Result
     if http.max_sessions == 0 {
         bail!("http.max_sessions must be at least 1");
     }
+    if http.request_body_timeout == 0 {
+        bail!("http.request_body_timeout must be at least 1 second");
+    }
     if http.session_idle_timeout == 0 && http.eviction_grace == 0 {
         bail!(
             "http.session_idle_timeout and http.eviction_grace cannot both be 0: idle sessions \
@@ -529,6 +538,7 @@ fn resolve_http(http: HttpInput, backend: &BackendConfig, floor: bool) -> Result
         api_keys,
         oauth,
         max_sessions: http.max_sessions,
+        request_body_timeout: Duration::from_secs(http.request_body_timeout),
         session_idle_timeout: secs_or_none(http.session_idle_timeout),
         eviction_grace: secs_or_none(http.eviction_grace),
     })
@@ -1144,6 +1154,10 @@ fn validate_sqlite_principals(sqlite: &SqliteConfig, transport: &Transport) -> R
 // Loading and strict key checking.
 // ---------------------------------------------------------------------------
 
+fn default_max_request_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
 fn default_max_rows() -> u64 {
     1000
 }
@@ -1158,6 +1172,10 @@ fn default_max_response_bytes() -> u64 {
 
 fn default_max_sessions() -> usize {
     16
+}
+
+fn default_request_body_timeout() -> u64 {
+    120
 }
 
 fn default_session_idle_timeout() -> u64 {
@@ -1246,6 +1264,7 @@ const ROOT_KEYS: &[&str] = &["database", "stdio", "http"];
 const DATABASE_KEYS: &[&str] = &[
     "driver",
     "read_only",
+    "max_request_bytes",
     "max_rows",
     "max_cell_bytes",
     "max_response_bytes",
@@ -1263,6 +1282,7 @@ const HTTP_KEYS: &[&str] = &[
     "listen",
     "trusted_proxy_headers",
     "max_sessions",
+    "request_body_timeout",
     "session_idle_timeout",
     "eviction_grace",
     "api_key",
@@ -1565,8 +1585,9 @@ fn print_help() {
         "The config file has a required [database] table holding driver\n",
         "(mysql/mariadb/postgres/sqlite) plus server settings: host/port/database/tls\n",
         "for network backends, or path (and optional create = true, or\n",
-        "path = \":memory:\") for sqlite. Optional read_only = true and output caps\n",
-        "(max_rows, max_cell_bytes, max_response_bytes; 0 disables).\n",
+        "path = \":memory:\") for sqlite. Optional read_only = true and caps\n",
+        "(max_request_bytes, max_rows, max_cell_bytes, max_response_bytes).\n",
+        "Requests default to 64 MiB. Set any cap to 0 to disable it.\n",
         "\n",
         "Exactly one transport section is required. [stdio] serves a local agent over\n",
         "stdin/stdout and holds that principal's user/password (empty table for\n",
@@ -1574,7 +1595,8 @@ fn print_help() {
         "them with named api keys ([http.api_key.<name>] tables holding key, user,\n",
         "password, optional read_only) and/or OAuth ([http.oauth]). Each principal\n",
         "brings its own database account; per-principal read_only tightens the\n",
-        "[database] floor, never loosens it.\n",
+        "[database] floor, never loosens it. Set [http] request_body_timeout in\n",
+        "seconds for MCP uploads after initialization (default 120, minimum 1).\n",
         "\n",
         "Unknown keys are an error. Store API keys and static credentials in this\n",
         "0600 file. OAuth users enter their credentials on the sign-in page.",
@@ -1631,6 +1653,7 @@ mod tests {
             port = 3307
             database = "app"
             read_only = true
+            max_request_bytes = 0
             max_rows = 50
             tls = true
 
@@ -1641,6 +1664,7 @@ mod tests {
         )
         .unwrap();
         assert!(config.database.read_only);
+        assert_eq!(config.database.max_request_bytes, 0);
         assert_eq!(config.database.max_rows, 50);
         let BackendConfig::Mariadb(net) = &config.database.backend else {
             panic!("wrong backend");
@@ -1661,6 +1685,7 @@ mod tests {
         let config =
             parse("[database]\ndriver = \"mysql\"\nhost = \"h\"\n[stdio]\nuser = \"u\"").unwrap();
         assert!(!config.database.read_only);
+        assert_eq!(config.database.max_request_bytes, 64 * 1024 * 1024);
         assert_eq!(config.database.max_rows, 1000);
         assert_eq!(config.database.max_cell_bytes, 16 * 1024);
         assert_eq!(config.database.max_response_bytes, 256 * 1024);
@@ -1765,6 +1790,7 @@ mod tests {
         assert!(!b.read_only);
         assert_eq!(b.credentials.as_ref().unwrap().password.expose_secret(), "");
         assert_eq!(http.max_sessions, 16);
+        assert_eq!(http.request_body_timeout, Duration::from_secs(120));
         assert_eq!(http.session_idle_timeout.unwrap().as_secs(), 28_800);
         assert_eq!(http.eviction_grace.unwrap().as_secs(), 300);
     }
@@ -2610,6 +2636,12 @@ password_hash = "$sentinel-secret"
 
         let err = format!("{:#}", cfg("max_sessions = 0").unwrap_err());
         assert!(err.contains("at least 1"), "{err}");
+
+        let err = format!("{:#}", cfg("request_body_timeout = 0").unwrap_err());
+        assert!(
+            err.contains("http.request_body_timeout must be at least 1 second"),
+            "{err}"
+        );
 
         // listen must be a numeric IP:port, not a hostname.
         let err = parse_err(&format!(

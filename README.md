@@ -227,6 +227,18 @@ Network database setup has a 30-second deadline per connection, including
 startup validation and read-only checks. OAuth sign-in keeps its shorter
 three-second deadline. These limits do not apply to user SQL.
 
+## Request limits
+
+`[database] max_request_bytes` defaults to 64 MiB (67,108,864 bytes) for
+both transports. It counts the entire JSON message, including escaping
+and the line ending on stdio. HTTP applies the cap to the request body
+after initialization. Set it to `0` to disable the cap. Larger requests
+use more memory, and your database or proxy may impose a lower limit.
+
+For HTTP, `[http] request_body_timeout` defaults to 120 seconds per upload
+after initialization. See the [HTTP guide](docs/http.md#request-limits)
+for timing and initialization limits.
+
 ## Query results
 
 - Send multiple statements separated by semicolons. Results arrive in order.
