@@ -216,14 +216,15 @@ async fn test_create_flow_and_typing(cfg: &Configs) -> Result<()> {
 
 async fn test_multi_statement_and_poison(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.plain).await?;
+    let id = mcp.open().await?;
 
-    let two = tool_payload(&mcp.call("SELECT 1; SELECT 2,3").await?)?;
+    let two = tool_payload(&mcp.exec(&id, "SELECT 1; SELECT 2,3").await?)?;
     ensure!(two["result_sets"][0]["rows"] == json!([[1]]));
     ensure!(two["result_sets"][1]["rows"] == json!([[2, 3]]));
 
     // Later-statement failure: in-band error, earlier set stays intact.
     let first = tool_payload(
-        &mcp.call("SELECT 1 AS ok; SELECT * FROM nonexistent")
+        &mcp.exec(&id, "SELECT 1 AS ok; SELECT * FROM nonexistent")
             .await?,
     )?;
     ensure!(first["result_sets"][0]["rows"] == json!([[1]]));
@@ -234,14 +235,14 @@ async fn test_multi_statement_and_poison(cfg: &Configs) -> Result<()> {
         "missing in-band error: {first}"
     );
     // The next call must still be clean.
-    let second = tool_payload(&mcp.call("SELECT 42 AS fine").await?)?;
+    let second = tool_payload(&mcp.exec(&id, "SELECT 42 AS fine").await?)?;
     ensure!(second["result_sets"][0]["rows"] == json!([[42]]));
     ensure!(second.get("error").is_none());
 
     // First-statement failure: tool error, next call clean.
-    let bad = mcp.call("SELECT * FROM nonexistent").await?;
+    let bad = mcp.exec(&id, "SELECT * FROM nonexistent").await?;
     ensure!(tool_is_error(&bad) && tool_text(&bad).contains("SQL error"));
-    let after = tool_payload(&mcp.call("SELECT 7").await?)?;
+    let after = tool_payload(&mcp.exec(&id, "SELECT 7").await?)?;
     ensure!(after["result_sets"][0]["rows"] == json!([[7]]));
 
     mcp.close().await?;
@@ -289,9 +290,10 @@ async fn test_caps(cfg: &Configs) -> Result<()> {
 
 async fn test_temp_table_session(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.plain).await?;
-    tool_payload(&mcp.call("CREATE TEMP TABLE tt (a INTEGER)").await?)?;
-    tool_payload(&mcp.call("INSERT INTO tt VALUES (7)").await?)?;
-    let payload = tool_payload(&mcp.call("SELECT * FROM tt").await?)?;
+    let id = mcp.open().await?;
+    tool_payload(&mcp.exec(&id, "CREATE TEMP TABLE tt (a INTEGER)").await?)?;
+    tool_payload(&mcp.exec(&id, "INSERT INTO tt VALUES (7)").await?)?;
+    let payload = tool_payload(&mcp.exec(&id, "SELECT * FROM tt").await?)?;
     mcp.close().await?;
     ensure!(payload["result_sets"][0]["rows"] == json!([[7]]));
     Ok(())
@@ -435,4 +437,206 @@ fn dir_entries(dir: &Path) -> Result<Vec<String>> {
         .collect::<Result<_>>()?;
     entries.sort();
     Ok(entries)
+}
+
+#[tokio::test]
+async fn stdio_connection_contract() -> Result<()> {
+    let dir = TempDir::new()?;
+    for enabled in [true, false] {
+        let config = write_cfg(
+            dir.path(),
+            "sessions.toml",
+            &format!(
+                "[database]\ndriver = 'sqlite'\npath = ':memory:'\nallow_persistent_connections = {enabled}\n[stdio]\n"
+            ),
+            0o600,
+        )?;
+        let mut mcp = McpSession::start(&config).await?;
+        assert_tool_schemas(&mcp.tools_list().await?, enabled)?;
+        tool_payload(
+            &mcp.call("CREATE TABLE saved(n); BEGIN; INSERT INTO saved VALUES (1)")
+                .await?,
+        )?;
+        let saved = tool_payload(&mcp.call("SELECT count(*) FROM saved").await?)?;
+        ensure!(first_rows(&saved)[0][0] == 0, "{saved}");
+        tool_payload(
+            &mcp.call("CREATE TEMP TABLE one_shot(x); INSERT INTO one_shot VALUES (1)")
+                .await?,
+        )?;
+        ensure!(tool_is_error(&mcp.call("SELECT * FROM one_shot").await?));
+        let null = mcp
+            .tool("sql_exec", json!({"sql":"SELECT 1","connection_id":null}))
+            .await?;
+        if !enabled {
+            ensure!(tool_is_error(&null), "{null}");
+            ensure!(tool_is_error(&mcp.exec("new", "SELECT 1").await?));
+            let direct = mcp.tool("sql_session", json!({"action":"open"})).await?;
+            ensure!(
+                direct.get("error").is_some() || tool_is_error(&direct),
+                "{direct}"
+            );
+            mcp.close().await?;
+            continue;
+        }
+        tool_payload(&null)?;
+        let a = mcp.open().await?;
+        let b = mcp.open().await?;
+        ensure!(a != b);
+        for args in invalid_session_args(&a) {
+            let result = mcp.tool("sql_session", args).await?;
+            ensure!(tool_is_error(&result), "{result}");
+        }
+        for args in [
+            json!({"connection_id":a}),
+            json!({"sql":"SELECT 1","action":"open"}),
+            json!({"sql":"SELECT 1","connection_id":3}),
+        ] {
+            let result = mcp.tool("sql_exec", args).await?;
+            ensure!(tool_is_error(&result), "{result}");
+        }
+        tool_payload(
+            &mcp.exec(
+                &a,
+                "CREATE TEMP TABLE t AS SELECT 42; BEGIN; INSERT INTO saved VALUES (2)",
+            )
+            .await?,
+        )?;
+        ensure!(tool_is_error(&mcp.exec(&b, "SELECT * FROM t").await?));
+        ensure!(tool_is_error(
+            &mcp.tool(
+                "sql_exec",
+                json!({"connection_id":null, "sql":"SELECT * FROM t"})
+            )
+            .await?
+        ));
+        // An SQL error leaves the handle usable and EXIT is ordinary SQL.
+        ensure!(tool_is_error(&mcp.exec(&a, "EXIT").await?));
+        tool_payload(
+            &mcp.exec(&a, "ROLLBACK; BEGIN; INSERT INTO saved VALUES (3)")
+                .await?,
+        )?;
+        tool_payload(
+            &mcp.exec(&a, "COMMIT; BEGIN; INSERT INTO saved VALUES (4)")
+                .await?,
+        )?;
+        mcp.close_connection(&a).await?;
+        for id in [&a, &a, "", "new", "new:abc", "close:abc"] {
+            let result = mcp.exec(id, "INSERT INTO saved VALUES (5)").await?;
+            ensure!(
+                tool_is_error(&result) && tool_text(&result).contains("not executed"),
+                "{result}"
+            );
+        }
+        for action in ["close", "status"] {
+            ensure!(tool_is_error(
+                &mcp.tool("sql_session", json!({"action":action,"connection_id":a}))
+                    .await?
+            ));
+        }
+        let saved = tool_payload(&mcp.exec(&b, "SELECT * FROM saved").await?)?;
+        ensure!(saved["result_sets"][0]["rows"] == json!([[3]]), "{saved}");
+        mcp.close_connection(&b).await?;
+        mcp.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_cancellation_stops_queued_sql_without_losing_the_connection() -> Result<()> {
+    use std::time::Duration;
+    let dir = TempDir::new()?;
+    let path = dir.path().join("queue.db");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE t(n); BEGIN IMMEDIATE")?;
+    let config = write_cfg(
+        dir.path(),
+        "queue.toml",
+        &format!("[database]\ndriver = 'sqlite'\npath = {path:?}\n[stdio]\n"),
+        0o600,
+    )?;
+    let mut mcp = McpSession::start(&config).await?;
+    let id = mcp.open().await?;
+    let insert = |n: u64| {
+        tool_request(
+            1000 + n,
+            "sql_exec",
+            json!({"sql":format!("INSERT INTO t VALUES ({n})"),"connection_id":id}),
+        )
+    };
+    mcp.send(insert(1)).await?;
+    let status = json!({"action":"status","connection_id":id});
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let response = mcp.tool("sql_session", status.clone()).await?;
+            if tool_payload(&response)?["status"] == "busy" {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    mcp.send(insert(2)).await?;
+    mcp.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1002,"reason":"cancelled queued write"}})).await?;
+    let probe = mcp.tool("sql_session", status).await?;
+    ensure!(tool_payload(&probe)?["status"] == "busy", "{probe}");
+    db.execute_batch("COMMIT")?;
+    let response = mcp.read_response(Duration::from_secs(5)).await?;
+    ensure!(response["id"] == 1001, "{response}");
+    tool_payload(&response)?;
+    let rows = tool_payload(&mcp.exec(&id, "SELECT n FROM t").await?)?;
+    ensure!(rows["result_sets"][0]["rows"] == json!([[1]]), "{rows}");
+    mcp.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdio_discovery_and_calls_without_a_handshake() -> Result<()> {
+    let dir = TempDir::new()?;
+    let config = write_cfg(
+        dir.path(),
+        "modern.toml",
+        "[database]\ndriver = 'sqlite'\npath = ':memory:'\n[stdio]\n",
+        0o600,
+    )?;
+    let mut mcp = McpSession::spawn(&config, &[], &[])?;
+    let request = |id, method, mut params: serde_json::Value| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},
+            "io.modelcontextprotocol/clientCapabilities":{}
+        });
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+    };
+    let info = mcp
+        .request(request(1, "server/discover", json!({})))
+        .await?;
+    ensure!(info["result"]["supportedVersions"].is_array(), "{info}");
+    assert_tool_schemas(
+        &mcp.request(request(2, "tools/list", json!({}))).await?,
+        true,
+    )?;
+    let open = mcp
+        .request(request(
+            3,
+            "tools/call",
+            json!({"name":"sql_session","arguments":{"action":"open"}}),
+        ))
+        .await?;
+    let id = tool_payload(&open)?["connection_id"].clone();
+    ensure!(id.is_string(), "{open}");
+    let exec = |n, sql| {
+        request(
+            n,
+            "tools/call",
+            json!({"name":"sql_exec","arguments":{"sql":sql,"connection_id":id}}),
+        )
+    };
+    tool_payload(
+        &mcp.request(exec(4, "CREATE TEMP TABLE t AS SELECT 42"))
+            .await?,
+    )?;
+    let result = tool_payload(&mcp.request(exec(5, "SELECT * FROM t")).await?)?;
+    ensure!(first_rows(&result)[0][0] == 42, "{result}");
+    mcp.close().await?;
+    Ok(())
 }

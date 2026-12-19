@@ -1,21 +1,23 @@
 pub mod mysql;
 pub mod postgres;
+mod sessions;
 pub mod sqlite;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+pub(crate) use sessions::{ConnectionPool, Identity, PrincipalKey, SessionDriver};
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{BackendConfig, Credentials, SqliteConfig};
 use crate::driver::mysql::MySqlDriver;
 use crate::driver::postgres::PostgresDriver;
 use crate::driver::sqlite::SqliteDriver;
-use crate::http::{PrincipalKey, RequestLogin};
+use crate::http::RequestLogin;
 use crate::oauth::endpoints::SessionGrant;
 
 /// Idle time before a TCP keepalive on a database connection. Sessions can sit
@@ -98,10 +100,16 @@ impl BackendProfile {
         format!("connection-local state was lost ({state})")
     }
 
+    pub(crate) fn lost_before_dispatch(&self, read_only: bool) -> ConnectionLost {
+        ConnectionLost(format!(
+            "database connection lost; this statement was not executed; {}",
+            self.lost_state(read_only)
+        ))
+    }
+
     pub(crate) fn connection_lost(&self, read_only: bool) -> ConnectionLost {
         ConnectionLost(format!(
-            "database connection lost; it will be re-established on the next \
-             call with fresh session state; {}",
+            "database connection lost; the outcome of the last statement may be unknown; {}",
             self.lost_state(read_only)
         ))
     }
@@ -185,22 +193,29 @@ pub(crate) struct SessionAccess {
     pub request_cancel: CancellationToken,
     pub grant: Option<Arc<SessionGrant>>,
     pub login: Option<RequestLogin>,
+    pub(crate) dispatched: Arc<AtomicBool>,
 }
 
 impl SessionAccess {
     pub(crate) fn for_request(&self, request_cancel: CancellationToken) -> Self {
         Self {
-            cancel: self.cancel.clone(),
             request_cancel,
             grant: self.grant.clone(),
-            login: None,
+            login: self.login.clone(),
+            ..Default::default()
         }
+    }
+
+    // SQLite can apply PRAGMAs during preparation. Record dispatch before
+    // handing the first statement to the backend, even if the batch fails.
+    fn mark_dispatched(&self) {
+        self.dispatched.store(true, Ordering::Release);
     }
 
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(
             !self.cancel.is_cancelled(),
-            "MCP session closed; this statement was not executed"
+            "SQL connection retired; this statement was not executed"
         );
         anyhow::ensure!(
             !self.request_cancel.is_cancelled(),
@@ -213,7 +228,7 @@ impl SessionAccess {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => {
-                anyhow::anyhow!("MCP session closed; this statement was not executed")
+                anyhow::anyhow!("SQL connection retired; this statement was not executed")
             }
             _ = self.request_cancel.cancelled() => {
                 anyhow::anyhow!("MCP request cancelled; this statement was not executed")
@@ -244,12 +259,16 @@ impl SessionAccess {
 }
 
 #[async_trait::async_trait]
-pub trait Driver: Send + Sync {
+pub trait Driver: Send + Sync + 'static {
+    /// SQLite may roll back a transaction or checkpoint a WAL on close.
+    /// Network drivers override this to await socket shutdown directly.
+    async fn shutdown(self: Arc<Self>) {
+        if let Err(error) = tokio::task::spawn_blocking(move || drop(self)).await {
+            eprintln!("[sql-mcp] database cleanup failed: {error}");
+        }
+    }
+
     fn name(&self) -> &'static str;
-
-    fn introspection_hint(&self) -> &'static str;
-
-    fn exec_notes(&self) -> &'static str;
 
     /// Report an already known connection loss without waiting or doing I/O.
     fn connection_closed(&self) -> bool {
@@ -433,13 +452,24 @@ impl DriverFactory {
                         .await?,
                 )
             }
-            BackendConfig::Sqlite(config) => Arc::new(SqliteDriver::connect(
-                config,
-                self.profile,
-                read_only,
-                self.memory_uri.as_deref(),
-            )?),
+            BackendConfig::Sqlite(_) => {
+                let factory = self.clone();
+                tokio::task::spawn_blocking(move || factory.open_sqlite(read_only))
+                    .await
+                    .context("opening SQLite database")??
+            }
         })
+    }
+
+    /// File lookup, open and the probe query can all block. Call this on
+    /// the blocking pool, keeping any SQL slot with the worker.
+    fn open_sqlite(&self, read_only: bool) -> Result<Arc<dyn Driver>> {
+        Ok(Arc::new(SqliteDriver::connect(
+            self.sqlite_config().expect("SQLite backend"),
+            self.profile,
+            read_only,
+            self.memory_uri.as_deref(),
+        )?))
     }
 
     pub(crate) async fn verify_oauth_login(
@@ -460,402 +490,12 @@ impl DriverFactory {
         }
     }
 
-    pub fn new_http_session(
-        self: &Arc<Self>,
-        pool: Arc<ConnectionPool>,
-        principal: PrincipalKey,
-        read_only: bool,
-    ) -> Arc<dyn Driver> {
-        let source = if matches!(self.backend, BackendConfig::Sqlite(_)) {
-            None
-        } else {
-            Some(LoginSource::Http(principal))
-        };
-        SessionDriver::new(Arc::clone(self), pool, source, read_only)
-    }
-
-    /// Stdio has no incoming bearer secret. Keep exactly the startup credential
-    /// and reuse the already validated connection until it fails.
-    pub fn stdio_session(
-        self: &Arc<Self>,
-        driver: Arc<dyn Driver>,
-        credentials: Option<Credentials>,
-        read_only: bool,
-    ) -> Result<Arc<dyn Driver>> {
-        let Some(credentials) = credentials else {
-            return Ok(driver);
-        };
-        let pool = ConnectionPool::new(1, None);
-        let session = SessionDriver::new(
-            self.clone(),
-            pool.clone(),
-            Some(LoginSource::Stdio(credentials)),
-            read_only,
-        );
-        pool.reserve(&session)?;
-        *session.state.try_lock().expect("new stdio session") = SessionState::Connected(driver);
-        pool.set_idle_since(session.id, Some(Instant::now()));
-        Ok(session)
-    }
-
-    fn introspection_hint(&self) -> &'static str {
+    pub(crate) fn introspection_hint(&self) -> &'static str {
         self.profile.introspection_hint()
     }
 
-    fn exec_notes(&self) -> &'static str {
+    pub(crate) fn exec_notes(&self) -> &'static str {
         self.profile.exec_notes()
-    }
-
-    fn lost_state(&self, read_only: bool) -> String {
-        self.profile.lost_state(read_only)
-    }
-}
-
-pub struct ConnectionPool {
-    max: usize,
-    eviction_grace: Option<Duration>,
-    next_id: std::sync::atomic::AtomicU64,
-    state: StdMutex<PoolState>,
-}
-
-#[derive(Default)]
-struct PoolState {
-    entries: HashMap<u64, PoolEntry>,
-    verifying: usize,
-}
-
-// Track only reserved and connected slots. Sharing the connection state
-// lets the pool retire an idle connection without owning the SessionDriver,
-// whose destructor needs the pool lock.
-struct PoolEntry {
-    state: Arc<Mutex<SessionState>>,
-    idle_since: Option<Instant>,
-}
-
-enum SessionLoss {
-    Disconnected,
-    Evicted(Duration),
-}
-
-impl PoolEntry {
-    fn try_retire(&self, reason: SessionLoss) -> bool {
-        if self.idle_since.is_none() {
-            return false;
-        }
-        // SQL locks its state before taking the pool lock. Never wait for
-        // that state while holding the pool lock.
-        let Ok(mut state) = self.state.try_lock() else {
-            return false;
-        };
-        let SessionState::Connected(driver) = &*state else {
-            return false;
-        };
-        if matches!(reason, SessionLoss::Disconnected) && !driver.connection_closed() {
-            return false;
-        }
-        *state = SessionState::Lost(reason);
-        true
-    }
-}
-
-impl PoolState {
-    fn has_capacity(&mut self, max: usize) -> bool {
-        if self.verifying + self.entries.len() >= max {
-            self.entries
-                .retain(|_, entry| !entry.try_retire(SessionLoss::Disconnected));
-        }
-        self.verifying + self.entries.len() < max
-    }
-
-    fn evict_oldest(&mut self, now: Instant, grace: Duration) -> bool {
-        let mut candidates: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(&id, entry)| Some((entry.idle_since?, id)))
-            .filter(|(since, _)| now.duration_since(*since) >= grace)
-            .collect();
-        candidates.sort_unstable();
-        for (since, id) in candidates {
-            if self.entries[&id].try_retire(SessionLoss::Evicted(now.duration_since(since))) {
-                self.entries.remove(&id);
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// A short-lived database slot borrowed by a sign-in. Dropping the verification
-/// future on completion, timeout, or disconnect returns the slot to the pool.
-pub(crate) struct VerificationSlot<'a>(&'a ConnectionPool);
-
-impl Drop for VerificationSlot<'_> {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().verifying -= 1;
-    }
-}
-
-impl ConnectionPool {
-    pub fn new(max: usize, eviction_grace: Option<Duration>) -> Arc<Self> {
-        Arc::new(Self {
-            max,
-            eviction_grace,
-            next_id: std::sync::atomic::AtomicU64::new(1),
-            state: StdMutex::default(),
-        })
-    }
-
-    pub(crate) fn try_reserve_verification(&self) -> Option<VerificationSlot<'_>> {
-        const MAX_CONCURRENT_VERIFICATIONS: usize = 8;
-        let mut state = self.state.lock().unwrap();
-        if state.verifying >= MAX_CONCURRENT_VERIFICATIONS || !state.has_capacity(self.max) {
-            return None;
-        }
-        state.verifying += 1;
-        Some(VerificationSlot(self))
-    }
-
-    fn allocate_id(&self) -> u64 {
-        use std::sync::atomic::Ordering;
-
-        self.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn reserve(&self, session: &SessionDriver) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        if state.has_capacity(self.max)
-            || self
-                .eviction_grace
-                .is_some_and(|grace| state.evict_oldest(now, grace))
-        {
-            state.entries.insert(
-                session.id,
-                PoolEntry {
-                    state: Arc::clone(&session.state),
-                    idle_since: None,
-                },
-            );
-            return Ok(());
-        }
-
-        let retry_after = self.eviction_grace.and_then(|grace| {
-            state
-                .entries
-                .values()
-                .filter_map(|entry| entry.idle_since)
-                .map(|since| grace.saturating_sub(now.duration_since(since)))
-                .min()
-        });
-        match (self.eviction_grace, retry_after) {
-            (None, _) => anyhow::bail!(
-                "database session unavailable: all {} sql-mcp connection slots are in use \
-                 and pressure eviction is disabled; this statement was not executed, retry later",
-                self.max
-            ),
-            (_, Some(wait)) => anyhow::bail!(
-                "database session unavailable: all {} sql-mcp connection slots are in use; \
-                 the oldest idle session becomes eligible for eviction in about {} seconds; \
-                 this statement was not executed, retry later",
-                self.max,
-                wait.as_secs().max(1)
-            ),
-            (_, None) => anyhow::bail!(
-                "database session unavailable: all {} sql-mcp connection slots are executing; \
-                 this statement was not executed, retry later",
-                self.max
-            ),
-        }
-    }
-
-    fn set_idle_since(&self, id: u64, since: Option<Instant>) {
-        self.state
-            .lock()
-            .unwrap()
-            .entries
-            .get_mut(&id)
-            .expect("reserved connection slot")
-            .idle_since = since;
-    }
-
-    fn release(&self, id: u64) {
-        self.state.lock().unwrap().entries.remove(&id);
-    }
-}
-
-struct PoolUse<'a> {
-    pool: &'a ConnectionPool,
-    id: u64,
-    connected: bool,
-}
-
-impl Drop for PoolUse<'_> {
-    fn drop(&mut self) {
-        if self.connected {
-            self.pool.set_idle_since(self.id, Some(Instant::now()));
-        } else {
-            self.pool.release(self.id);
-        }
-    }
-}
-
-enum SessionState {
-    Empty,
-    Connected(Arc<dyn Driver>),
-    Lost(SessionLoss),
-}
-
-enum LoginSource {
-    Http(PrincipalKey),
-    Stdio(Credentials),
-}
-
-struct SessionDriver {
-    factory: Arc<DriverFactory>,
-    pool: Arc<ConnectionPool>,
-    id: u64,
-    source: Option<LoginSource>,
-    read_only: bool,
-    state: Arc<Mutex<SessionState>>,
-}
-
-impl SessionDriver {
-    fn new(
-        factory: Arc<DriverFactory>,
-        pool: Arc<ConnectionPool>,
-        source: Option<LoginSource>,
-        read_only: bool,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            factory,
-            id: pool.allocate_id(),
-            pool,
-            source,
-            read_only,
-            state: Arc::new(Mutex::new(SessionState::Empty)),
-        })
-    }
-}
-
-impl Drop for SessionDriver {
-    fn drop(&mut self) {
-        self.pool.release(self.id);
-    }
-}
-
-#[async_trait::async_trait]
-impl Driver for SessionDriver {
-    fn name(&self) -> &'static str {
-        self.factory.name()
-    }
-
-    fn introspection_hint(&self) -> &'static str {
-        self.factory.introspection_hint()
-    }
-
-    fn exec_notes(&self) -> &'static str {
-        self.factory.exec_notes()
-    }
-
-    async fn assert_read_only(&self) -> Result<()> {
-        Ok(())
-    }
-
-    async fn exec(&self, sql: &str, limits: Limits, access: &SessionAccess) -> Result<QueryOutput> {
-        // Take ownership before waiting. Even if the future is cancelled in
-        // the queue, no rmcp context clone can retain the key.
-        let login = match &self.source {
-            Some(LoginSource::Http(owner)) => Some(
-                access
-                    .login
-                    .as_ref()
-                    .context("missing request login")?
-                    .take_for(owner)?,
-            ),
-            _ => None,
-        };
-        // rmcp dispatches concurrent calls into separate tasks. Retiring a
-        // session or cancelling a request must stop calls waiting for a
-        // connection or a previous call.
-        let mut state = tokio::select! {
-            biased;
-            error = access.cancelled() => return Err(error),
-            state = self.state.lock() => state,
-        };
-        if let SessionState::Lost(reason) = &*state {
-            let detail = match reason {
-                SessionLoss::Disconnected => "database connection lost while idle".to_owned(),
-                SessionLoss::Evicted(idle_for) => format!(
-                    "database session was evicted after {} seconds idle to free connection capacity",
-                    idle_for.as_secs()
-                ),
-            };
-            *state = SessionState::Empty;
-            return Err(anyhow::anyhow!(
-                "{detail}; this statement was not executed; {}; \
-                 a fresh database session will be established on the next call",
-                self.factory.lost_state(self.read_only)
-            ));
-        }
-        let mut pool_use = PoolUse {
-            pool: &self.pool,
-            id: self.id,
-            connected: false,
-        };
-        if matches!(*state, SessionState::Empty) {
-            // A queued call may be the one that opens a connection. Recheck
-            // before it can evict a victim or present credentials to the DB.
-            access.check().await?;
-            self.pool.reserve(self)?;
-            let connect = async {
-                let driver = if let Some(login) = login {
-                    self.factory
-                        .connect_with_purpose(
-                            Some(login.open()?),
-                            self.read_only,
-                            access.grant.is_some(),
-                        )
-                        .await?
-                } else {
-                    let credentials = match &self.source {
-                        Some(LoginSource::Stdio(creds)) => Some(creds),
-                        _ => None,
-                    };
-                    self.factory.connect_as(credentials, self.read_only).await?
-                };
-                // Read-only is an assertion about the account, re-verified on every
-                // fresh connection: grants can change between sign-in (or startup
-                // validation) and the moment this session actually connects.
-                if self.read_only && !driver.enforces_read_only_at_connection() {
-                    driver
-                        .assert_read_only()
-                        .await
-                        .context("verifying the read-only database account for this session")?;
-                }
-                Ok::<_, anyhow::Error>(driver)
-            };
-            let driver = tokio::select! {
-                biased;
-                error = access.cancelled() => return Err(error),
-                driver = self.factory.with_setup_deadline(connect) => driver?,
-            };
-            *state = SessionState::Connected(driver);
-        } else {
-            drop(login);
-            self.pool.set_idle_since(self.id, None);
-        }
-        pool_use.connected = true;
-        let SessionState::Connected(driver) = &*state else {
-            unreachable!("session connected above")
-        };
-        let result = driver.exec(sql, limits, access).await;
-        if let Err(error) = &result
-            && error.is::<ConnectionLost>()
-        {
-            *state = SessionState::Empty;
-            pool_use.connected = false;
-        }
-        result
     }
 }
 
@@ -915,213 +555,6 @@ mod tests {
         DriverFactory::new(BackendConfig::Sqlite(config))
     }
 
-    #[tokio::test]
-    async fn stalled_handshake_releases_slot_and_allows_a_fresh_attempt() -> anyhow::Result<()> {
-        use super::{ConnectionPool, Limits, PrincipalKey, RequestLogin, SessionAccess};
-        use crate::config::Credentials;
-        use crate::oauth::crypto::ApiLogin;
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let net = toml::from_str(&format!("host = '127.0.0.1'\nport = {port}"))?;
-        let factory = Arc::new(DriverFactory::new(BackendConfig::Postgres(net)));
-        let owner = PrincipalKey::ApiKey("test".into());
-        let login = ApiLogin::seal(
-            "test",
-            &Credentials {
-                user: "test".into(),
-                password: "test".into(),
-            },
-        )?;
-        let pool = ConnectionPool::new(1, None);
-        let session = factory.new_http_session(pool.clone(), owner.clone(), false);
-        let limits = Limits {
-            max_rows: 1,
-            max_cell_bytes: 100,
-            max_response_bytes: 100,
-        };
-        for _ in 0..2 {
-            let access = SessionAccess {
-                login: Some(RequestLogin::new(owner.clone(), login.for_request("test"))),
-                ..Default::default()
-            };
-            let mut call = session.exec("SELECT 1", limits, &access);
-            let (_socket, _) = tokio::select! {
-                accepted = listener.accept() => accepted?,
-                result = &mut call => panic!("unexpected completion: {result:?}"),
-            };
-            assert!(pool.try_reserve_verification().is_none());
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(31)).await;
-            let err = call.await.unwrap_err();
-            tokio::time::resume();
-            assert!(err.to_string().contains("setup timed out"), "{err:#}");
-            assert!(pool.try_reserve_verification().is_some());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn network_verification_and_mcp_sessions_share_the_connection_limit() {
-        use super::{ConnectionPool, SessionDriver};
-        use std::sync::Arc;
-
-        let pool = ConnectionPool::new(1, None);
-        let factory = Arc::new(sqlite_factory("path = \":memory:\""));
-        let session = SessionDriver::new(factory, Arc::clone(&pool), None, false);
-        let verification = pool.try_reserve_verification().unwrap();
-        assert!(pool.reserve(&session).is_err());
-        drop(verification);
-        pool.reserve(&session).unwrap();
-        assert!(pool.try_reserve_verification().is_none());
-        drop(session);
-        assert!(pool.try_reserve_verification().is_some());
-    }
-
-    #[tokio::test]
-    async fn abandoned_calls_release_login_even_with_a_cloned_context() {
-        use super::{
-            ConnectionPool, Driver, Limits, LoginSource, PrincipalKey, RequestLogin, SessionAccess,
-            SessionDriver,
-        };
-        use crate::oauth::crypto::{SealedLogin, new_dek};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        let owner = PrincipalKey::ApiKey("test".into());
-        let session = SessionDriver::new(
-            Arc::new(sqlite_factory(r#"path = ":memory:""#)),
-            ConnectionPool::new(1, None),
-            Some(LoginSource::Http(owner.clone())),
-            false,
-        );
-        let limits = Limits {
-            max_rows: 0,
-            max_cell_bytes: 0,
-            max_response_bytes: 0,
-        };
-        let access_for_call = || SessionAccess {
-            login: Some(RequestLogin::new(
-                owner.clone(),
-                SealedLogin::oauth(new_dek(), vec![], "user".into()),
-            )),
-            ..Default::default()
-        };
-
-        let busy = session.state.lock().await;
-        let access = access_for_call();
-        let copy = access.clone();
-        let mut queued = Box::pin(session.exec("SELECT 1", limits, &access));
-        assert!(futures_util::poll!(&mut queued).is_pending());
-        access.request_cancel.cancel();
-        assert!(queued.await.is_err());
-        assert!(copy.login.unwrap().take_for(&owner).is_err());
-
-        let access = access_for_call();
-        let queued = session.exec("SELECT 1", limits, &access);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), queued)
-                .await
-                .is_err()
-        );
-        assert!(access.login.unwrap().take_for(&owner).is_err());
-        drop(busy);
-
-        // Opening malformed ciphertext must consume the key and return the slot.
-        let access = access_for_call();
-        assert!(session.exec("SELECT 1", limits, &access).await.is_err());
-        assert!(access.login.unwrap().take_for(&owner).is_err());
-        assert!(session.pool.try_reserve_verification().is_some());
-    }
-
-    #[tokio::test]
-    async fn retiring_a_session_stops_queued_sql() {
-        use super::{ConnectionPool, Driver, Limits, SessionAccess, SessionDriver};
-        use std::sync::Arc;
-
-        let access = SessionAccess::default();
-        let session = SessionDriver::new(
-            Arc::new(sqlite_factory(r#"path = ":memory:""#)),
-            ConnectionPool::new(1, None),
-            None,
-            false,
-        );
-        let _busy = session.state.lock().await;
-        let limits = Limits {
-            max_rows: 0,
-            max_cell_bytes: 0,
-            max_response_bytes: 0,
-        };
-        let mut queued = std::pin::pin!(session.exec("COMMIT", limits, &access));
-        assert!(futures_util::poll!(&mut queued).is_pending());
-        access.cancel.cancel();
-        assert!(matches!(
-            futures_util::poll!(queued),
-            std::task::Poll::Ready(Err(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_request_stops_queued_sql_without_retiring_the_session() {
-        use super::{
-            ConnectionPool, Driver, Limits, SessionAccess, SessionDriver, SessionLoss, SessionState,
-        };
-        use std::sync::Arc;
-        use tokio_util::sync::CancellationToken;
-
-        let access = SessionAccess::default();
-        let session = SessionDriver::new(
-            Arc::new(sqlite_factory(r#"path = ":memory:""#)),
-            ConnectionPool::new(1, None),
-            None,
-            false,
-        );
-        let limits = Limits {
-            max_rows: 0,
-            max_cell_bytes: 0,
-            max_response_bytes: 0,
-        };
-        let busy = session.state.lock().await;
-        let request_cancel = CancellationToken::new();
-        let request_access = access.for_request(request_cancel.clone());
-        let mut queued = std::pin::pin!(session.exec(
-            "CREATE TABLE should_not_exist(n)",
-            limits,
-            &request_access
-        ));
-        assert!(futures_util::poll!(&mut queued).is_pending());
-        request_cancel.cancel();
-        let error = match futures_util::poll!(queued) {
-            std::task::Poll::Ready(Err(error)) => error.to_string(),
-            other => panic!("expected cancelled queued call to fail, got {other:?}"),
-        };
-        assert!(error.contains("cancelled"), "{error}");
-        drop(busy);
-
-        // The session itself remains usable for later calls.
-        let out = session.exec("SELECT 1", limits, &access).await.unwrap();
-        assert_eq!(out.result_sets[0].rows[0][0], serde_json::json!(1));
-
-        // A pre-cancelled request must not swallow a pending SessionState::Lost notice.
-        *session.state.lock().await = SessionState::Lost(SessionLoss::Disconnected);
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let err = session
-            .exec("SELECT 1", limits, &access.for_request(cancelled))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cancelled"), "{err}");
-        let lost = session
-            .exec("SELECT 1", limits, &access)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(lost.contains("lost while idle"), "{lost}");
-    }
-
     #[test]
     fn recorded_oauth_target_survives_replacing_the_sqlite_file() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1138,95 +571,6 @@ mod tests {
         std::fs::rename(&app, dir.path().join("original.db"))?;
         std::fs::write(&app, "")?;
         assert_eq!(sqlite_factory(&config).oauth_target()?, recorded);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn queued_writes_recheck_the_grant_before_the_monitor_runs() -> anyhow::Result<()> {
-        use super::{ConnectionPool, Driver, Limits, SessionAccess, SessionDriver, SessionGrant};
-        use crate::oauth::store::{NewSession, Store, StoreLimits, now_secs};
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("store.db");
-        let app = dir.path().join("app.db");
-        let database = rusqlite::Connection::open(&app)?;
-        database.execute("CREATE TABLE writes (n)", [])?;
-        let factory = Arc::new(sqlite_factory(&format!("path = {app:?}")));
-        let store = Arc::new(Store::open(
-            &path,
-            StoreLimits::default(),
-            "test",
-            factory.sqlite_config(),
-            None,
-        )?);
-        store.register_client("client", None, &[])?;
-        let other = rusqlite::Connection::open(&path)?;
-        for (i, (retire, reason)) in [
-            (
-                "UPDATE sessions SET access_expires_at = 0, refresh_expires_at = 0",
-                "grant retired",
-            ),
-            ("DELETE FROM sessions", "grant retired"),
-            // Not knowing is as final as a no, but must not claim to be one.
-            (
-                "ALTER TABLE sessions RENAME TO unavailable",
-                "could not check OAuth access",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let hash = [i as u8; 32];
-            store.create_session(NewSession {
-                signed_in_at: now_secs(),
-                deadline: None,
-                client_id: "client",
-                username: "alice",
-                read_only: false,
-                access_hash: &hash,
-                refresh_hash: &hash,
-                refresh_family_hash: &hash,
-                wrap_salt: &[],
-                dek_wrap_access: &[],
-                dek_wrap_refresh: &[],
-                cred_ciphertext: &[],
-                access_ttl: 60,
-                refresh_ttl: 600,
-            })?;
-            let access = SessionAccess {
-                grant: Some(Arc::new(SessionGrant {
-                    principal_id: store.lookup_access(&hash)?.unwrap().principal_id,
-                    read_only: false,
-                    store: Arc::clone(&store),
-                })),
-                ..Default::default()
-            };
-            let session = SessionDriver::new(
-                Arc::clone(&factory),
-                ConnectionPool::new(1, None),
-                None,
-                false,
-            );
-            let limits = Limits {
-                max_rows: 0,
-                max_cell_bytes: 0,
-                max_response_bytes: 0,
-            };
-            session.exec("SELECT 1", limits, &access).await?;
-            let busy = session.state.lock().await;
-            let mut queued =
-                std::pin::pin!(session.exec("INSERT INTO writes VALUES (1)", limits, &access));
-            assert!(futures_util::poll!(&mut queued).is_pending());
-            other.execute(retire, [])?;
-            drop(busy);
-            assert!(queued.await.unwrap_err().to_string().contains(reason));
-            assert_eq!(
-                database.query_row("SELECT count(*) FROM writes", [], |row| row
-                    .get::<_, i64>(0))?,
-                0
-            );
-        }
         Ok(())
     }
 

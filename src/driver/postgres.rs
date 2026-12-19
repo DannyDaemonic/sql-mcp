@@ -27,11 +27,10 @@ const DEFAULT_PORT: u16 = 5432;
 /// took effect, and knows how to recover if it opened its own explicit transaction.
 const ROLLBACK_NOTE: &str = " (all statements of one call run in a single transaction: earlier \
      statements from this call were rolled back, unless the call issued its own BEGIN/COMMIT; \
-     any explicit transaction left open is now aborted, and a later call must run ROLLBACK, or \
-     ROLLBACK TO <savepoint>, to clear it)";
+     on a persistent connection, use ROLLBACK or ROLLBACK TO <savepoint> to clear an \
+     aborted explicit transaction)";
 
 pub struct PostgresDriver {
-    // This driver owns one physical connection. SessionDriver handles recovery.
     session: Mutex<Option<PgSession>>,
     profile: &'static BackendProfile,
     read_only: bool,
@@ -153,16 +152,14 @@ async fn assert_read_only_client(client: &Client) -> Result<()> {
 
 #[async_trait::async_trait]
 impl Driver for PostgresDriver {
+    async fn shutdown(self: Arc<Self>) {
+        if let Some(session) = self.session.lock().await.take() {
+            session.discard().await;
+        }
+    }
+
     fn name(&self) -> &'static str {
         self.profile.name()
-    }
-
-    fn introspection_hint(&self) -> &'static str {
-        self.profile.introspection_hint()
-    }
-
-    fn exec_notes(&self) -> &'static str {
-        self.profile.exec_notes()
     }
 
     fn connection_closed(&self) -> bool {
@@ -187,14 +184,14 @@ impl Driver for PostgresDriver {
         };
         let Some(session) = guard.as_ref().filter(|pg| !pg.client.is_closed()) else {
             *guard = None;
-            bail!(self.profile.connection_lost(self.read_only));
+            bail!(self.profile.lost_before_dispatch(self.read_only));
         };
         let client = &session.client;
         access.check().await?;
+        access.mark_dispatched();
         match run_query(client, sql, limits).await {
             Ok(output) => Ok(output),
-            // Broken connection: drop it so the next call reconnects, and never retry the
-            // statement; if it was a write, a retry could run it twice.
+            // Never retry. A write could run twice.
             Err(e) if connection_lost(&e) => {
                 guard.take().unwrap().discard().await;
                 Err(anyhow::Error::new(e).context(self.profile.connection_lost(self.read_only)))
@@ -202,14 +199,13 @@ impl Driver for PostgresDriver {
 
             // Not a server-reported SQL error and not flagged closed: a protocol-level
             // failure (COPY FROM STDIN / TO STDOUT does this). Session state is unknowable,
-            // so drop the client now and let the next call reconnect cleanly.
+            // so discard the connection.
             Err(e) if e.as_db_error().is_none() => {
                 guard.take().unwrap().discard().await;
                 Err(anyhow::Error::new(e).context(super::ConnectionLost(format!(
                     "the call failed at the protocol level (COPY FROM STDIN / TO STDOUT \
                      is not supported over this transport) and the connection was \
-                     discarded; it will be re-established on the next call with fresh \
-                     session state; {}",
+                     discarded; the outcome of the last statement may be unknown; {}",
                     self.profile.lost_state(self.read_only)
                 ))))
             }

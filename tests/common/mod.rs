@@ -118,7 +118,7 @@ impl McpSession {
         Self::start_with(config, &[], &[]).await
     }
 
-    pub async fn start_with(config: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Self> {
+    pub fn spawn(config: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Self> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_sql-mcp"));
         cmd.arg("-c")
             .arg(config)
@@ -134,14 +134,18 @@ impl McpSession {
         let stdin = child.stdin.take().context("child stdin")?;
         let stdout = child.stdout.take().context("child stdout")?;
         let stderr = child.stderr.take().context("child stderr")?;
-        let mut session = Self {
+        Ok(Self {
             child,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout).lines(),
             stderr: Some(stderr),
             next_id: 2,
             instructions: String::new(),
-        };
+        })
+    }
+
+    pub async fn start_with(config: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Self> {
+        let mut session = Self::spawn(config, args, envs)?;
         session.send(initialize_request()).await?;
         let response = session.read_response(MCP_TIMEOUT).await?;
         ensure!(
@@ -183,20 +187,39 @@ impl McpSession {
             .await
     }
 
-    pub async fn call(&mut self, sql: &str) -> Result<Value> {
+    pub async fn tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        self.request(json!({
-            "jsonrpc":"2.0",
-            "id":id,
-            "method":"tools/call",
-            "params":{"name":"sql_exec","arguments":{"sql":sql}},
-        }))
-        .await
+        self.request(tool_request(id, name, arguments)).await
+    }
+
+    pub async fn open(&mut self) -> Result<String> {
+        connection_id(&self.tool("sql_session", json!({"action":"open"})).await?)
+    }
+
+    pub async fn close_connection(&mut self, handle: &str) -> Result<()> {
+        let result = self
+            .tool(
+                "sql_session",
+                json!({"action":"close","connection_id":handle}),
+            )
+            .await?;
+        ensure!(tool_payload(&result)? == json!({"closed":true}), "{result}");
+        Ok(())
+    }
+
+    pub async fn call(&mut self, sql: &str) -> Result<Value> {
+        self.tool("sql_exec", json!({"sql":sql})).await
+    }
+
+    pub async fn exec(&mut self, handle: &str, sql: &str) -> Result<Value> {
+        self.tool("sql_exec", json!({"sql":sql, "connection_id":handle}))
+            .await
     }
 
     pub async fn call_with_rss(
         &mut self,
+        handle: &str,
         sql: &str,
         response_timeout: Duration,
     ) -> Result<(Value, u64)> {
@@ -206,7 +229,7 @@ impl McpSession {
             "jsonrpc":"2.0",
             "id":id,
             "method":"tools/call",
-            "params":{"name":"sql_exec","arguments":{"sql":sql}},
+            "params":{"name":"sql_exec","arguments":{"sql":sql, "connection_id":handle}},
         }))
         .await?;
 
@@ -351,6 +374,7 @@ impl HttpServer {
 pub async fn response_payload(response: reqwest::Response, id: u64) -> Result<Value> {
     use futures_util::StreamExt;
 
+    ensure!(!response.headers().contains_key("mcp-session-id"));
     let content_type = response
         .headers()
         .get("content-type")
@@ -594,31 +618,59 @@ pub async fn obtain_tokens(
     ))
 }
 
+pub fn tool_request(id: u64, name: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc":"2.0", "id":id, "method":"tools/call",
+        "params":{"name":name,"arguments":arguments}
+    })
+}
+
+pub fn invalid_session_args(id: &str) -> Vec<Value> {
+    vec![
+        json!({}),
+        json!({"action":"open","connection_id":null}),
+        json!({"action":"open","name":"abc"}),
+        json!({"action":"open","connection_id":id}),
+        json!({"action":"close","connection_id":id,"sql":"SELECT 1"}),
+        json!({"action":"close"}),
+        json!({"action":"status","connection_id":null}),
+        json!({"action":"status","connection_id":""}),
+        json!({"action":"list"}),
+        json!({"action":0}),
+        json!({"action":{"open":null}}),
+        json!({"action":{"status":null},"connection_id":id}),
+        json!({"action":{"close":null},"connection_id":id}),
+    ]
+}
+
+fn connection_id(response: &Value) -> Result<String> {
+    let payload = tool_payload(response)?;
+    let id = payload["connection_id"]
+        .as_str()
+        .context("missing connection_id")?;
+    ensure!(
+        !id.is_empty() && payload == json!({"connection_id":id}),
+        "{payload}"
+    );
+    Ok(id.to_owned())
+}
+
 pub fn bearer_mcp_post(
     client: &reqwest::Client,
     url: &str,
     token: &str,
-    session: Option<&str>,
     body: &Value,
 ) -> reqwest::RequestBuilder {
-    let mut request = client
+    client
         .post(url)
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .header("accept", "application/json, text/event-stream")
-        .body(body.to_string());
-    if let Some(session) = session {
-        request = request.header("mcp-session-id", session);
-    }
-    request
+        .body(body.to_string())
 }
 
-pub async fn bearer_mcp_initialize(
-    client: &reqwest::Client,
-    url: &str,
-    token: &str,
-) -> Result<String> {
-    let response = bearer_mcp_post(client, url, token, None, &initialize_request())
+pub async fn bearer_mcp_initialize(client: &reqwest::Client, url: &str, token: &str) -> Result<()> {
+    let response = bearer_mcp_post(client, url, token, &initialize_request())
         .send()
         .await?;
     ensure!(
@@ -626,52 +678,96 @@ pub async fn bearer_mcp_initialize(
         "initialize: {}",
         response.status()
     );
-    let session = response
-        .headers()
-        .get("mcp-session-id")
-        .context("missing mcp-session-id")?
-        .to_str()?
-        .to_owned();
-    response_payload(response, 1).await?;
+    let init = response_payload(response, 1).await?;
+    ensure!(init["result"]["protocolVersion"] == "2025-06-18", "{init}");
     let initialized = bearer_mcp_post(
         client,
         url,
         token,
-        Some(&session),
         &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )
     .send()
     .await?;
     ensure!(initialized.status() == reqwest::StatusCode::ACCEPTED);
-    Ok(session)
+    Ok(())
+}
+
+pub async fn bearer_mcp_tool(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Result<Value> {
+    let response = bearer_mcp_post(client, url, token, &tool_request(id, name, arguments))
+        .send()
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "tools/call: {} {}",
+        response.status(),
+        response.text().await?
+    );
+    response_payload(response, id).await
+}
+
+async fn open_response(client: &reqwest::Client, url: &str, token: &str) -> Result<Value> {
+    bearer_mcp_tool(
+        client,
+        url,
+        token,
+        1,
+        "sql_session",
+        json!({"action":"open"}),
+    )
+    .await
+}
+
+pub async fn bearer_mcp_open(client: &reqwest::Client, url: &str, token: &str) -> Result<String> {
+    connection_id(&open_response(client, url, token).await?)
+}
+
+/// Cancellation and grant retirement invalidate IDs before asynchronous
+/// shutdown releases their slots. Explicit close must still work immediately.
+pub async fn open_after_cleanup(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+) -> Result<String> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let response = open_response(client, url, token).await?;
+            if tool_is_error(&response)
+                && tool_text(&response).contains("connection slots are in use")
+            {
+                sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            return connection_id(&response);
+        }
+    })
+    .await
+    .context("waiting for the previous connection to release its slot")?
 }
 
 pub async fn bearer_mcp_sql(
     client: &reqwest::Client,
     url: &str,
     token: &str,
-    session: &str,
+    handle: &str,
     id: u64,
     sql: &str,
 ) -> Result<Value> {
-    let response = bearer_mcp_post(
+    bearer_mcp_tool(
         client,
         url,
         token,
-        Some(session),
-        &json!({
-            "jsonrpc":"2.0", "id":id, "method":"tools/call",
-            "params":{"name":"sql_exec","arguments":{"sql":sql}}
-        }),
+        id,
+        "sql_exec",
+        json!({"sql":sql,"connection_id":handle}),
     )
-    .send()
-    .await?;
-    ensure!(
-        response.status().is_success(),
-        "tools/call: {}",
-        response.status()
-    );
-    response_payload(response, id).await
+    .await
 }
 
 pub fn rss_kb(pid: u32) -> Option<u64> {
@@ -840,5 +936,51 @@ pub fn ensure_eq_json(actual: &Value, expected: &Value, label: &str) -> Result<(
         actual == expected,
         "{label} mismatch:\nactual: {actual}\nexpected: {expected}"
     );
+    Ok(())
+}
+
+pub fn assert_tool_schemas(response: &Value, enabled: bool) -> Result<()> {
+    let tools = response["result"]["tools"]
+        .as_array()
+        .context("tools/list")?;
+    ensure!(tools.len() == if enabled { 2 } else { 1 }, "{response}");
+    let exec = &tools[0];
+    ensure!(exec["name"] == "sql_exec");
+    let schema = &exec["inputSchema"];
+    ensure!(
+        schema["required"] == json!(["sql"]) && schema["additionalProperties"] == false,
+        "{schema}"
+    );
+    let props = schema["properties"].as_object().context("properties")?;
+    ensure!(props["sql"]["type"] == "string");
+    if enabled {
+        ensure!(
+            props.len() == 2 && props["connection_id"]["type"] == json!(["string", "null"]),
+            "{schema}"
+        );
+        let session = &tools[1];
+        ensure!(session["name"] == "sql_session");
+        let schema = &session["inputSchema"];
+        ensure!(
+            schema["required"] == json!(["action"]) && schema["additionalProperties"] == false,
+            "{schema}"
+        );
+        let props = &schema["properties"];
+        ensure!(
+            props["action"]["enum"] == json!(["open", "status", "close"]),
+            "{schema}"
+        );
+        let id = &props["connection_id"];
+        ensure!(
+            id["type"] == "string" && id.get("default").is_none(),
+            "{schema}"
+        );
+    } else {
+        ensure!(
+            props.len() == 1 && !exec.to_string().contains("connection_id"),
+            "{exec}"
+        );
+        ensure!(!exec.to_string().contains("sql_session"));
+    }
     Ok(())
 }

@@ -22,11 +22,47 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::config::{Credentials, OAuthUsers, Transport};
-use crate::driver::{ConnectionPool, Driver, DriverFactory, Limits, SessionAccess};
+use crate::driver::{
+    ConnectionPool, Driver, DriverFactory, Identity, Limits, PrincipalKey, SessionAccess,
+    SessionDriver,
+};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SqlExecArgs {
     sql: String,
+    connection_id: Option<String>,
+}
+
+// Require a JSON string. Serde's default enum representation also accepts
+// objects such as {"close": null}, which must never retire a connection.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(field_identifier, rename_all = "lowercase")]
+#[schemars(inline)]
+enum SessionAction {
+    Open,
+    Status,
+    Close,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SqlSessionArgs {
+    action: SessionAction,
+    /// Required for status and close. Omit for open.
+    #[serde(
+        default,
+        deserialize_with = "present_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    connection_id: Option<String>,
+}
+
+// Only sql_exec accepts an explicit null. For session actions, distinguish
+// omission from an ID that was supplied with the wrong type.
+fn present_id<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 #[derive(Clone, Copy)]
@@ -45,8 +81,7 @@ impl ServerLimits {
 
 #[derive(Clone)]
 pub struct SqlServer {
-    driver: Arc<dyn Driver>,
-    read_only: bool,
+    driver: Arc<SessionDriver>,
     limits: ServerLimits,
     tool_router: ToolRouter<Self>,
     access: SessionAccess,
@@ -57,84 +92,63 @@ pub struct SqlServerFactory {
     driver: Arc<DriverFactory>,
     pool: Arc<ConnectionPool>,
     limits: ServerLimits,
+    allow_persistent_connections: bool,
 }
 
 impl SqlServerFactory {
-    fn new(driver: Arc<DriverFactory>, pool: Arc<ConnectionPool>, limits: ServerLimits) -> Self {
-        Self {
-            driver,
-            pool,
-            limits,
-        }
-    }
-
-    /// Build the MCP session for the request currently being served, as the
-    /// principal http.rs authenticated and bound to the task. Fails closed:
-    /// no bound identity means no session, never a session with someone
-    /// else's credentials.
-    fn new_session(
+    fn server(
         &self,
-        oauth: Option<&oauth::endpoints::OAuthRuntime>,
-    ) -> Result<SqlServer, std::io::Error> {
-        let (identity, cancel) = http::current_session().ok_or_else(|| {
-            std::io::Error::other(
-                "no authenticated identity is bound to this request; refusing to create \
-                 an MCP session",
-            )
-        })?;
-        let grant = match &identity.principal {
-            http::PrincipalKey::ApiKey(_) => None,
-            http::PrincipalKey::OAuthSession(id) => {
-                let runtime =
-                    oauth.ok_or_else(|| std::io::Error::other("missing OAuth runtime"))?;
-                Some(runtime.session_grant(id.clone(), identity.read_only))
-            }
+        owner: Identity,
+        credentials: Option<Arc<Credentials>>,
+        access: SessionAccess,
+    ) -> SqlServer {
+        let mut server = SqlServer {
+            driver: Arc::new(SessionDriver {
+                factory: self.driver.clone(),
+                pool: self.pool.clone(),
+                owner,
+                credentials,
+            }),
+            limits: self.limits,
+            tool_router: SqlServer::tool_router(),
+            access,
         };
-        Ok(SqlServer::new(
-            self.driver.new_http_session(
-                Arc::clone(&self.pool),
-                identity.principal,
-                identity.read_only,
-            ),
-            identity.read_only,
-            self.limits,
-            SessionAccess {
-                cancel,
-                grant,
-                ..Default::default()
-            },
-        ))
+        let description = server.tool_description(self.allow_persistent_connections);
+        let tool = &mut server
+            .tool_router
+            .map
+            .get_mut("sql_exec")
+            .expect("sql_exec route")
+            .attr;
+        tool.description = Some(description.into());
+        if !self.allow_persistent_connections {
+            Arc::make_mut(&mut tool.input_schema)["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("connection_id");
+            server.tool_router.remove_route("sql_session");
+        }
+        server
     }
 }
 
 #[tool_router]
 impl SqlServer {
-    fn new(
-        driver: Arc<dyn Driver>,
-        read_only: bool,
-        limits: ServerLimits,
-        access: SessionAccess,
-    ) -> Self {
-        Self {
-            driver,
-            read_only,
-            limits,
-            tool_router: Self::tool_router(),
-            access,
-        }
-    }
-
     #[tool(description = "Execute SQL against the configured database.")]
     async fn sql_exec(
         &self,
         Parameters(args): Parameters<SqlExecArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let mut access = self.access.for_request(context.ct);
-        access.login = context.extensions.get::<http::RequestLogin>().cloned();
+        let access = self.access.for_request(context.ct);
         match self
             .driver
-            .exec(&args.sql, self.limits.output, &access)
+            .exec(
+                args.sql,
+                args.connection_id.as_deref(),
+                self.limits.output,
+                access,
+            )
             .await
         {
             Ok(output) => {
@@ -150,7 +164,48 @@ impl SqlServer {
         }
     }
 
-    fn tool_description(&self) -> String {
+    #[tool(
+        description = "Open a persistent SQL connection for use across sql_exec calls, check its status (idle or busy), or close it. Open takes no ID and returns a connection_id. Pass that exact ID for status or close. Commit or roll back explicitly before closing."
+    )]
+    async fn sql_session(
+        &self,
+        Parameters(args): Parameters<SqlSessionArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let access = self.access.for_request(context.ct);
+        if !matches!(args.action, SessionAction::Open)
+            && let Some(login) = &access.login
+        {
+            login.discard();
+        }
+        let result = match (args.action, args.connection_id.as_deref()) {
+            (SessionAction::Open, None) => self
+                .driver
+                .open(&access)
+                .await
+                .map(|id| serde_json::json!({"connection_id": id})),
+            (SessionAction::Open, Some(_)) => Err(anyhow::anyhow!("open takes no connection_id")),
+            (_, None | Some("")) => Err(anyhow::anyhow!(
+                "status and close require a nonempty connection_id"
+            )),
+            (SessionAction::Status, Some(id)) => self
+                .driver
+                .status(id, &access)
+                .await
+                .map(|status| serde_json::json!({"status": status})),
+            (SessionAction::Close, Some(id)) => self
+                .driver
+                .close(id, &access)
+                .await
+                .map(|()| serde_json::json!({"closed": true})),
+        };
+        Ok(match result {
+            Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+        })
+    }
+
+    fn tool_description(&self, persistent: bool) -> String {
         let mut caps = Vec::new();
         if let Some(bytes) = self.limits.max_request_bytes {
             caps.push(format!(
@@ -173,6 +228,11 @@ impl SqlServer {
             caps.push(format!("~{} bytes per response", output.max_response_bytes));
         }
         let mut notes = String::new();
+        if persistent {
+            notes.push_str(" Omit connection_id or pass null for a fresh connection. For transactions, temporary tables or settings across calls, open a connection with sql_session and pass its connection_id unchanged to every call.");
+        } else {
+            notes.push_str(" Each call uses a fresh connection.");
+        }
         if !caps.is_empty() {
             notes.push_str(&format!(" Limits: {}.", caps.join(", ")));
         }
@@ -190,15 +250,15 @@ impl SqlServer {
              Returns JSON: {{\"result_sets\": [...]}}; each entry is {{columns, rows}} \
              or {{rows_affected, last_insert_id}}. Later statement errors are returned \
              as \"error\" with earlier results.{}{notes}",
-            self.driver.name(),
-            self.driver.exec_notes(),
+            self.driver.factory.name(),
+            self.driver.factory.exec_notes(),
         )
     }
 }
 
 impl ServerHandler for SqlServer {
     fn get_info(&self) -> ServerConfig {
-        let mode = if self.read_only {
+        let mode = if self.driver.owner.read_only {
             " Read-only mode is enabled."
         } else {
             ""
@@ -209,8 +269,8 @@ impl ServerHandler for SqlServer {
                 "Runs SQL against a {} database via the tool `sql_exec`. \
                  There are no schema tools; use SQL introspection directly, \
                  e.g. {}.{mode}",
-                self.driver.name(),
-                self.driver.introspection_hint(),
+                self.driver.factory.name(),
+                self.driver.factory.introspection_hint(),
             ))
     }
 
@@ -219,9 +279,25 @@ impl ServerHandler for SqlServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if request.name == "sql_exec"
+            && !self.tool_router.has_route("sql_session")
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|args| args.contains_key("connection_id"))
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "connection_id is disabled for this server",
+            )])
+            .into());
+        }
         self.tool_router
             .call(ToolCallContext::new(self, request, context))
             .await
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router.get(name).cloned()
     }
 
     async fn list_tools(
@@ -229,14 +305,8 @@ impl ServerHandler for SqlServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let mut tools = self.tool_router.list_all();
-        for tool in &mut tools {
-            if tool.name == "sql_exec" {
-                tool.description = Some(self.tool_description().into());
-            }
-        }
         Ok(ListToolsResult {
-            tools,
+            tools: self.tool_router.list_all(),
             ..Default::default()
         })
     }
@@ -352,6 +422,20 @@ async fn main() -> Result<()> {
         },
     };
     let factory = Arc::new(DriverFactory::new(database.backend));
+    let pool = ConnectionPool::new(
+        database.max_sessions,
+        config::secs_or_none(database.eviction_grace),
+        config::secs_or_none(database.session_idle_timeout),
+    );
+    if database.allow_persistent_connections {
+        tokio::spawn(pool.clone().expire_idle());
+    }
+    let servers = SqlServerFactory {
+        driver: factory.clone(),
+        pool: pool.clone(),
+        limits,
+        allow_persistent_connections: database.allow_persistent_connections,
+    };
 
     let cap = |n: u64| {
         if n == 0 {
@@ -387,8 +471,16 @@ async fn main() -> Result<()> {
                 config.read_only,
             )
             .await?;
-            let driver = factory.stdio_session(driver, config.credentials, config.read_only)?;
-            let server = SqlServer::new(driver, config.read_only, limits, SessionAccess::default());
+            // Keep the shared in-memory database alive between fresh calls.
+            let _keeper = factory.requires_lifetime_keeper().then_some(driver);
+            let server = servers.server(
+                Identity {
+                    principal: PrincipalKey::Stdio,
+                    read_only: config.read_only,
+                },
+                config.credentials.map(Arc::new),
+                SessionAccess::default(),
+            );
             let (input, output) = stdio();
             let transport = AsyncRwTransport::new_server(input, output)
                 .with_max_line_length(limits.request_byte_limit());
@@ -498,7 +590,6 @@ async fn main() -> Result<()> {
             // oauth-only server must start even with the database down. SQLite has
             // no database credentials, so its file path/create intent is checked
             // above even when OAuth is the only HTTP auth mode.
-            let pool = ConnectionPool::new(http.max_sessions, http.eviction_grace);
             let oauth = match http.oauth.take() {
                 Some(config) => Some(Arc::new(oauth::endpoints::OAuthRuntime::new(
                     config,
@@ -509,239 +600,9 @@ async fn main() -> Result<()> {
                 None => None,
             };
 
-            let servers = SqlServerFactory::new(factory, pool, limits);
             let _keeper = keeper;
             http::serve(listener, servers, *http, oauth).await?
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::driver::QueryOutput;
-    use std::sync::Mutex as StdMutex;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::sync::{Mutex, Notify};
-
-    struct BlockingDriver {
-        lock: Mutex<()>,
-        first_entered: Notify,
-        release_first: Notify,
-        cancelled: Notify,
-        executed: StdMutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl Driver for BlockingDriver {
-        fn name(&self) -> &'static str {
-            "mock"
-        }
-
-        fn introspection_hint(&self) -> &'static str {
-            "SELECT 1"
-        }
-
-        fn exec_notes(&self) -> &'static str {
-            ""
-        }
-
-        async fn assert_read_only(&self) -> Result<()> {
-            Ok(())
-        }
-
-        async fn exec(
-            &self,
-            sql: &str,
-            _limits: Limits,
-            access: &SessionAccess,
-        ) -> Result<QueryOutput> {
-            let _guard = tokio::select! {
-                biased;
-                error = access.cancelled() => {
-                    self.cancelled.notify_one();
-                    return Err(error);
-                },
-                guard = self.lock.lock() => guard,
-            };
-            self.executed.lock().unwrap().push(sql.to_owned());
-            if sql == "FIRST" {
-                self.first_entered.notify_one();
-                self.release_first.notified().await;
-            }
-            Ok(QueryOutput {
-                result_sets: Vec::new(),
-                error: None,
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn mcp_cancelled_notification_stops_queued_sql_exec() -> Result<()> {
-        let driver = Arc::new(BlockingDriver {
-            lock: Mutex::new(()),
-            first_entered: Notify::new(),
-            release_first: Notify::new(),
-            cancelled: Notify::new(),
-            executed: StdMutex::default(),
-        });
-        let limits = ServerLimits {
-            max_request_bytes: None,
-            request_body_timeout: None,
-            output: Limits {
-                max_rows: 0,
-                max_cell_bytes: 0,
-                max_response_bytes: 0,
-            },
-        };
-        let server = SqlServer::new(
-            Arc::clone(&driver) as Arc<dyn Driver>,
-            false,
-            limits,
-            SessionAccess::default(),
-        );
-        // The request context must stay out of the tool schema.
-        let tools = server.tool_router.list_all();
-        let sql_tool = tools.iter().find(|tool| tool.name == "sql_exec").unwrap();
-        let props = sql_tool.input_schema["properties"].as_object().unwrap();
-        assert_eq!(props.len(), 1);
-        assert!(props.contains_key("sql"));
-
-        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-        let (server_read, server_write) = tokio::io::split(server_io);
-        let (client_read, mut client_write) = tokio::io::split(client_io);
-        let mut client_lines = BufReader::new(client_read).lines();
-
-        let service_task = tokio::spawn(async move {
-            let service = server.serve((server_read, server_write)).await?;
-            service.waiting().await?;
-            Ok::<_, anyhow::Error>(())
-        });
-
-        async fn send(
-            writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
-            msg: serde_json::Value,
-        ) -> std::io::Result<()> {
-            let line = format!("{msg}\n");
-            writer.write_all(line.as_bytes()).await?;
-            writer.flush().await
-        }
-
-        send(
-            &mut client_write,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "1"}
-                }
-            }),
-        )
-        .await?;
-        let init_line =
-            tokio::time::timeout(std::time::Duration::from_secs(2), client_lines.next_line())
-                .await
-                .context("waiting for initialize response")??
-                .unwrap();
-        let init_msg: serde_json::Value = serde_json::from_str(&init_line)?;
-        assert_eq!(init_msg["id"], 1);
-
-        send(
-            &mut client_write,
-            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        )
-        .await?;
-
-        // Call 1 blocks inside the driver while holding the connection lock.
-        send(
-            &mut client_write,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "sql_exec", "arguments": {"sql": "FIRST"}}
-            }),
-        )
-        .await?;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            driver.first_entered.notified(),
-        )
-        .await
-        .context("waiting for FIRST to enter driver")?;
-
-        // Call 2 queues behind Call 1, then gets cancelled via MCP notifications/cancelled.
-        send(
-            &mut client_write,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": "sql_exec", "arguments": {"sql": "CANCELLED_WRITE"}}
-            }),
-        )
-        .await?;
-        send(
-            &mut client_write,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/cancelled",
-                "params": {"requestId": 3, "reason": "client aborted"}
-            }),
-        )
-        .await?;
-
-        // rmcp drops replies to cancelled requests. Observe cancellation in
-        // the driver while the first call still holds the connection lock.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            driver.cancelled.notified(),
-        )
-        .await
-        .context("waiting for queued SQL to stop")?;
-
-        // Release Call 1 and verify Call 2 never ran, while a follow-up Call 3 succeeds.
-        driver.release_first.notify_one();
-        let first_line =
-            tokio::time::timeout(std::time::Duration::from_secs(2), client_lines.next_line())
-                .await
-                .context("waiting for FIRST response")??
-                .unwrap();
-        let first_msg: serde_json::Value = serde_json::from_str(&first_line)?;
-        assert_eq!(first_msg["id"], 2);
-        assert_ne!(first_msg["result"]["isError"], true);
-
-        send(
-            &mut client_write,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": {"name": "sql_exec", "arguments": {"sql": "AFTER"}}
-            }),
-        )
-        .await?;
-        let after_line =
-            tokio::time::timeout(std::time::Duration::from_secs(2), client_lines.next_line())
-                .await
-                .context("waiting for AFTER response")??
-                .unwrap();
-        let after_msg: serde_json::Value = serde_json::from_str(&after_line)?;
-        assert_eq!(after_msg["id"], 4);
-        assert_ne!(after_msg["result"]["isError"], true);
-
-        assert_eq!(*driver.executed.lock().unwrap(), vec!["FIRST", "AFTER"]);
-
-        client_write.shutdown().await?;
-        drop(client_write);
-        drop(client_lines);
-        tokio::time::timeout(std::time::Duration::from_secs(2), service_task)
-            .await
-            .context("waiting for service task to exit")???;
-        Ok(())
-    }
 }

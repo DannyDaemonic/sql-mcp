@@ -6,9 +6,9 @@ SQL can also change session settings. A read-only transaction setting alone
 would let the next statement turn writes back on.
 
 Network accounts are checked at startup for stdio and API keys, at sign-in
-for OAuth, and on each new session connection. Changes to privileges on an
-open connection can take effect without another check. Reconnect after
-changing grants.
+for OAuth, and on every new connection. Changes to privileges on an open
+connection can take effect without another check. Close persistent
+connections after changing grants.
 
 Even a read-only account can run expensive queries or hold locks. Set
 database-side limits such as `statement_timeout` or `max_execution_time`.

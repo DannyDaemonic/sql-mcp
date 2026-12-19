@@ -18,9 +18,9 @@ use tempfile::TempDir;
 
 mod common;
 use common::{
-    HttpServer, REDIRECT_URI, bearer_mcp_initialize, bearer_mcp_post, bearer_mcp_sql,
-    fetch_sign_in_form, no_redirect_client, obtain_tokens, pkce_challenge, post_sign_in,
-    register_oauth_client, write_cfg,
+    HttpServer, REDIRECT_URI, bearer_mcp_initialize, bearer_mcp_open, bearer_mcp_post,
+    bearer_mcp_sql, fetch_sign_in_form, no_redirect_client, obtain_tokens, pkce_challenge,
+    post_sign_in, register_oauth_client, write_cfg,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -793,7 +793,7 @@ async fn test_memory_sign_in(dir: &Path) -> Result<()> {
     )?;
     let output = common::startup_with_config(&duplicate, &[], &[]).await?;
     common::ensure_refused(output, &["failed to bind"])?;
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let written = bearer_mcp_sql(
         &client,
         &server.url,
@@ -844,7 +844,7 @@ async fn test_existing_read_only_sqlite_file(dir: &Path) -> Result<()> {
     let client_id = register_oauth_client(&client, &server.url).await?;
 
     let (access, _) = obtain_tokens(&client, &server.url, &client_id, "alice", "pw", false).await?;
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let seen = bearer_mcp_sql(
         &client,
         &server.url,
@@ -909,7 +909,7 @@ async fn test_oauth_floor_applies_to_persisted_state(dir: &Path) -> Result<()> {
     server.stop().await?;
 
     let mut server = HttpServer::start(&read_only_config).await?;
-    let old_session = bearer_mcp_initialize(&client, &server.url, &old_access).await?;
+    let old_session = bearer_mcp_open(&client, &server.url, &old_access).await?;
     let denied = bearer_mcp_sql(
         &client,
         &server.url,
@@ -936,7 +936,7 @@ async fn test_oauth_floor_applies_to_persisted_state(dir: &Path) -> Result<()> {
         .as_str()
         .context("access_token")?
         .to_string();
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let denied = bearer_mcp_sql(
         &client,
         &server.url,
@@ -955,7 +955,7 @@ async fn test_oauth_floor_applies_to_persisted_state(dir: &Path) -> Result<()> {
     // Switching back to writable gives existing tokens and codes the access
     // they were signed in with, like undoing any other setting.
     let mut server = HttpServer::start(&writable_config).await?;
-    let untouched_session = bearer_mcp_initialize(&client, &server.url, &untouched_access).await?;
+    let untouched_session = bearer_mcp_open(&client, &server.url, &untouched_access).await?;
     let wrote = bearer_mcp_sql(
         &client,
         &server.url,
@@ -982,7 +982,7 @@ async fn test_oauth_floor_applies_to_persisted_state(dir: &Path) -> Result<()> {
         .as_str()
         .context("access_token")?
         .to_string();
-    let exchanged_session = bearer_mcp_initialize(&client, &server.url, &exchanged_access).await?;
+    let exchanged_session = bearer_mcp_open(&client, &server.url, &exchanged_access).await?;
     let wrote = bearer_mcp_sql(
         &client,
         &server.url,
@@ -1000,7 +1000,7 @@ async fn test_oauth_floor_applies_to_persisted_state(dir: &Path) -> Result<()> {
     let (fresh_access, _) = obtain_tokens(&client, &server.url, &client_id, "bob", "pw", false)
         .await
         .context("fresh writable sign-in after floor relaxed")?;
-    let fresh_session = bearer_mcp_initialize(&client, &server.url, &fresh_access).await?;
+    let fresh_session = bearer_mcp_open(&client, &server.url, &fresh_access).await?;
     let wrote = bearer_mcp_sql(
         &client,
         &server.url,
@@ -1049,7 +1049,7 @@ async fn test_read_only_key_with_writable_oauth_user(dir: &Path) -> Result<()> {
     let client_id = register_oauth_client(&client, &server.url).await?;
     let (access, _) =
         obtain_tokens(&client, &server.url, &client_id, "writer", "pw", false).await?;
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let written = bearer_mcp_sql(
         &client,
         &server.url,
@@ -1068,8 +1068,8 @@ async fn test_read_only_key_with_writable_oauth_user(dir: &Path) -> Result<()> {
 }
 
 /// A revoked session frees its sqlite rowid, and the next sign-in gets that same
-/// rowid back. If MCP sessions were pinned to the rowid, the next user would
-/// inherit the previous holder's live MCP session - and its database connection.
+/// rowid back. Binding connections to it would let the next user inherit
+/// the previous holder's database connections.
 async fn test_revoked_session_identity_is_not_reissued(dir: &Path) -> Result<()> {
     let db = dir.join("oauth-reissue.db");
     let store = dir.join("oauth-reissue.store.db");
@@ -1078,7 +1078,7 @@ async fn test_revoked_session_identity_is_not_reissued(dir: &Path) -> Result<()>
         "oauth-reissue.toml",
         &format!(
             "[database]\ndriver = \"sqlite\"\npath = {db:?}\ncreate = true\n\
-             [http]\nlisten = \"127.0.0.1:0\"\nsession_idle_timeout = 0\n\
+             session_idle_timeout = 0\nmax_sessions = 2\n[http]\nlisten = \"127.0.0.1:0\"\n\
              [http.oauth]\nissuer = \"http://127.0.0.1:1\"\n\
              insecure_http_loopback = true\n\
              store = {store:?}\n\
@@ -1091,16 +1091,17 @@ async fn test_revoked_session_identity_is_not_reissued(dir: &Path) -> Result<()>
     let client = no_redirect_client();
     let client_id = register_oauth_client(&client, &server.url).await?;
 
-    // Alice signs in and opens an MCP session, then has her OAuth session
+    // Alice signs in and opens two SQL connections, then has her OAuth session
     // revoked by replaying a rotated refresh token.
     let (alice_access, alice_refresh) =
         obtain_tokens(&client, &server.url, &client_id, "alice", "alice-pw", false).await?;
-    let alice_mcp = bearer_mcp_initialize(&client, &server.url, &alice_access).await?;
+    let alice_handle = bearer_mcp_open(&client, &server.url, &alice_access).await?;
+    let unused = bearer_mcp_open(&client, &server.url, &alice_access).await?;
     let locked = bearer_mcp_sql(
         &client,
         &server.url,
         &alice_access,
-        &alice_mcp,
+        &alice_handle,
         38,
         "BEGIN IMMEDIATE",
     )
@@ -1144,8 +1145,8 @@ async fn test_revoked_session_identity_is_not_reissued(dir: &Path) -> Result<()>
         replayed.status()
     );
 
-    // No request from the revoked client and no pool pressure. Its MCP
-    // session must roll back and release the write lock on its own.
+    // No request from the revoked client and no pool pressure. Its SQL
+    // connection must roll back and release the write lock on its own.
     independent.busy_timeout(std::time::Duration::from_secs(4))?;
     independent
         .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
@@ -1154,24 +1155,26 @@ async fn test_revoked_session_identity_is_not_reissued(dir: &Path) -> Result<()>
     // Bob signs in next and lands on the freed row.
     let (bob_access, _) =
         obtain_tokens(&client, &server.url, &client_id, "bob", "bob-pw", false).await?;
-    let stolen = bearer_mcp_post(
+    for id in [&alice_handle, &unused] {
+        let stolen = bearer_mcp_sql(&client, &server.url, &bob_access, id, 40, "SELECT 1").await?;
+        ensure!(
+            common::tool_is_error(&stolen) && common::tool_text(&stolen).contains("no longer open"),
+            "{stolen}"
+        );
+    }
+
+    // Both slots must be available again.
+    let bob_handle = common::open_after_cleanup(&client, &server.url, &bob_access).await?;
+    common::open_after_cleanup(&client, &server.url, &bob_access).await?;
+    let ok = bearer_mcp_sql(
         &client,
         &server.url,
         &bob_access,
-        Some(&alice_mcp),
-        &json!({"jsonrpc":"2.0","id":40,"method":"ping"}),
+        &bob_handle,
+        41,
+        "SELECT 1",
     )
-    .send()
     .await?;
-    ensure!(
-        stolen.status() == reqwest::StatusCode::NOT_FOUND,
-        "Alice's retired MCP session was still registered: {}",
-        stolen.status()
-    );
-
-    // Bob's own session still works, so the pinning is not just refusing him.
-    let bob_mcp = bearer_mcp_initialize(&client, &server.url, &bob_access).await?;
-    let ok = bearer_mcp_sql(&client, &server.url, &bob_access, &bob_mcp, 41, "SELECT 1").await?;
     ensure!(
         common::tool_text(&ok).contains("[[1]]"),
         "bob's own session broke: {ok}"
@@ -1236,7 +1239,7 @@ async fn test_old_refresh_token_still_revokes(dir: &Path) -> Result<()> {
     }
 
     // The live pair works right up until the ancient token is replayed.
-    let session = bearer_mcp_initialize(&client, &server.url, &latest_access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &latest_access).await?;
     let replay = client
         .post(format!("{}/token", server.url))
         .form(&[
@@ -1269,8 +1272,11 @@ async fn test_old_refresh_token_still_revokes(dir: &Path) -> Result<()> {
         &client,
         &server.url,
         &latest_access,
-        Some(&session),
-        &json!({"jsonrpc":"2.0","id":50,"method":"ping"}),
+        &common::tool_request(
+            50,
+            "sql_exec",
+            json!({"sql":"SELECT 1","connection_id":session}),
+        ),
     )
     .send()
     .await?;
@@ -1377,15 +1383,18 @@ async fn test_session_lifetime_bounds_refreshing(dir: &Path) -> Result<()> {
     )?;
     ensure!(expiry.0 + 3 == expiry.1 && expiry.1 == expiry.2 && expiry.1 == expiry.3);
     drop(conn);
-    let session = bearer_mcp_initialize(&client, &server.url, access).await?;
+    let session = bearer_mcp_open(&client, &server.url, access).await?;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
     let refused = bearer_mcp_post(
         &client,
         &server.url,
         access,
-        Some(&session),
-        &json!({"jsonrpc":"2.0","id":60,"method":"ping"}),
+        &common::tool_request(
+            60,
+            "sql_exec",
+            json!({"sql":"SELECT 1","connection_id":session}),
+        ),
     )
     .send()
     .await?;
@@ -1641,7 +1650,7 @@ async fn test_user_policy_applies_to_persisted_tokens(dir: &Path) -> Result<()> 
     let (chosen, _) = obtain_tokens(&client, &server.url, &client_id, "carol", "pw", true)
         .await
         .context("mint a token carol chose to be read-only")?;
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let wrote = bearer_mcp_sql(
         &client,
         &server.url,
@@ -1660,7 +1669,7 @@ async fn test_user_policy_applies_to_persisted_tokens(dir: &Path) -> Result<()> 
 
     // Same store, same token, carol now read-only.
     let mut server = HttpServer::start(&tightened).await?;
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let denied = bearer_mcp_sql(
         &client,
         &server.url,
@@ -1680,7 +1689,7 @@ async fn test_user_policy_applies_to_persisted_tokens(dir: &Path) -> Result<()> 
     // the one she made read-only herself.
     let mut server = HttpServer::start(&writable).await?;
     for (token, writes) in [(&access, true), (&chosen, false)] {
-        let session = bearer_mcp_initialize(&client, &server.url, token).await?;
+        let session = bearer_mcp_open(&client, &server.url, token).await?;
         let answer = bearer_mcp_sql(
             &client,
             &server.url,
@@ -1701,15 +1710,9 @@ async fn test_user_policy_applies_to_persisted_tokens(dir: &Path) -> Result<()> 
     let mut server = HttpServer::start(&removed).await?;
     let refused = refresh_tokens(&client, &server.url, &client_id, &refresh).await?;
     ensure!(refused.status() == reqwest::StatusCode::BAD_REQUEST);
-    let response = bearer_mcp_post(
-        &client,
-        &server.url,
-        &access,
-        None,
-        &common::initialize_request(),
-    )
-    .send()
-    .await?;
+    let response = bearer_mcp_post(&client, &server.url, &access, &common::initialize_request())
+        .send()
+        .await?;
     ensure!(
         response.status() == reqwest::StatusCode::UNAUTHORIZED,
         "token of a removed user still authenticated: {}",
@@ -1755,15 +1758,9 @@ async fn test_user_policy_applies_to_persisted_tokens(dir: &Path) -> Result<()> 
     let response = exchange_code(&client, &server.url, &client_id, &code).await?;
     ensure!(response.status() == reqwest::StatusCode::BAD_REQUEST);
     ensure!(response.json::<Value>().await?["error"] == "invalid_grant");
-    let response = bearer_mcp_post(
-        &client,
-        &server.url,
-        &access,
-        None,
-        &common::initialize_request(),
-    )
-    .send()
-    .await?;
+    let response = bearer_mcp_post(&client, &server.url, &access, &common::initialize_request())
+        .send()
+        .await?;
     ensure!(response.status() == reqwest::StatusCode::UNAUTHORIZED);
     obtain_tokens(
         &client,
@@ -1900,7 +1897,7 @@ async fn sqlite_oauth_grants_follow_the_configured_path_across_restores() -> Res
         obtain_tokens(&client, &server.url, &client_id, "alice", "pw", false).await?;
     let code = sign_in_code(&client, &server.url, &client_id, "alice", "pw").await?;
 
-    // No MCP session has opened an application connection yet. Replacing the
+    // No application connection has been opened yet. Replacing the
     // closed file must not invalidate a pending code or an issued token.
     let original = tmp.path().join("original.db");
     fs::rename(&db, &original)?;
@@ -1908,7 +1905,7 @@ async fn sqlite_oauth_grants_follow_the_configured_path_across_restores() -> Res
         .execute_batch("CREATE TABLE sample(n); INSERT INTO sample VALUES(42)")?;
     let exchanged = exchange_code(&client, &server.url, &client_id, &code).await?;
     ensure!(exchanged.status().is_success(), "{}", exchanged.status());
-    let session = bearer_mcp_initialize(&client, &server.url, &access).await?;
+    let session = bearer_mcp_open(&client, &server.url, &access).await?;
     let result = bearer_mcp_sql(
         &client,
         &server.url,
@@ -2208,20 +2205,14 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
     // the store recovers, without challenging the client to sign in again.
     let store_connection = Connection::open(&store)?;
     store_connection.execute("ALTER TABLE sessions RENAME TO unavailable_sessions", [])?;
-    let unavailable = bearer_mcp_post(
-        &client,
-        &url,
-        &alice_access,
-        None,
-        &common::initialize_request(),
-    )
-    .send()
-    .await?;
+    let unavailable = bearer_mcp_post(&client, &url, &alice_access, &common::initialize_request())
+        .send()
+        .await?;
     ensure!(unavailable.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     ensure!(!unavailable.headers().contains_key("www-authenticate"));
     store_connection.execute("ALTER TABLE unavailable_sessions RENAME TO sessions", [])?;
     drop(store_connection);
-    let alice_session = bearer_mcp_initialize(&client, &url, &alice_access).await?;
+    let alice_session = bearer_mcp_open(&client, &url, &alice_access).await?;
     let probe = bearer_mcp_sql(&client, &url, &alice_access, &alice_session, 9, "SELECT 1").await?;
     ensure!(
         common::tool_text(&probe).contains("[[1]]"),
@@ -2231,28 +2222,23 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
     // Bob (read-write) signs in, connects, and writes.
     let (bob_access, bob_refresh) =
         obtain_tokens(&client, &url, &client_id, "bob", "bobs-password", false).await?;
-    let malformed_no_session = bearer_mcp_post(
+    let ping = bearer_mcp_post(
         &client,
         &url,
         &bob_access,
-        None,
         &json!({"jsonrpc":"2.0","id":7,"method":"ping"}),
     )
     .send()
     .await?;
-    ensure!(
-        malformed_no_session.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-        "no-session non-initialize POST was not rejected before session setup: {}",
-        malformed_no_session.status()
-    );
-    let bob_session = bearer_mcp_initialize(&client, &url, &bob_access).await?;
+    ensure!(common::response_payload(ping, 7).await?["result"].is_object());
+    let bob_session = bearer_mcp_open(&client, &url, &bob_access).await?;
     let written = bearer_mcp_sql(
         &client,
         &url,
         &bob_access,
         &bob_session,
         10,
-        "CREATE TABLE flow(i); INSERT INTO flow VALUES(42)",
+        "CREATE TABLE flow(i); INSERT INTO flow VALUES(42); CREATE TEMP TABLE local_copy AS SELECT * FROM flow",
     )
     .await?;
     ensure!(
@@ -2264,7 +2250,7 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
     // other grant can write. Alice's account always requires it.
     let (reader_access, _) =
         obtain_tokens(&client, &url, &client_id, "bob", "bobs-password", true).await?;
-    let reader_session = bearer_mcp_initialize(&client, &url, &reader_access).await?;
+    let reader_session = bearer_mcp_open(&client, &url, &reader_access).await?;
     for (access, session) in [
         (&alice_access, &alice_session),
         (&reader_access, &reader_session),
@@ -2286,21 +2272,22 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
         );
     }
 
-    // Alice's token must not resume Bob's MCP session.
-    let hijack = bearer_mcp_post(
-        &client,
-        &url,
-        &alice_access,
-        Some(&bob_session),
-        &json!({"jsonrpc":"2.0","id":22,"method":"ping"}),
-    )
-    .send()
-    .await?;
-    ensure!(
-        hijack.status() == reqwest::StatusCode::FORBIDDEN,
-        "cross-principal session reuse: {}",
-        hijack.status()
-    );
+    // A second OAuth sign-in by the same person is a distinct owner.
+    for access in [&alice_access, &reader_access] {
+        let result = bearer_mcp_sql(
+            &client,
+            &url,
+            access,
+            &bob_session,
+            22,
+            "INSERT INTO flow VALUES(99)",
+        )
+        .await?;
+        ensure!(
+            common::tool_is_error(&result) && common::tool_text(&result).contains("no longer open"),
+            "{result}"
+        );
+    }
 
     // Wait for the server to accept the headers, then rotate before
     // sending the SQL. The old token must not authorize the delayed body.
@@ -2310,12 +2297,12 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
     let mut delayed = tokio::net::TcpStream::connect(addr).await?;
     let sql_body = json!({
         "jsonrpc":"2.0", "id":29, "method":"tools/call",
-        "params":{"name":"sql_exec","arguments":{"sql":"INSERT INTO flow VALUES(99)"}}
+        "params":{"name":"sql_exec","arguments":{"sql":"INSERT INTO flow VALUES(99)","connection_id":bob_session}}
     })
     .to_string();
     let headers = format!(
         "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bob_access}\r\n\
-         Mcp-Session-Id: {bob_session}\r\nContent-Type: application/json\r\n\
+         Content-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\nExpect: 100-continue\r\n\
          Connection: close\r\nContent-Length: {}\r\n\r\n",
         sql_body.len()
@@ -2327,7 +2314,7 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
     ensure!(received == interim, "expected HTTP 100 Continue");
 
     // Refresh rotation: new pair works, old pair is fully dead, and the
-    // rotated access token continues Bob's existing MCP session.
+    // rotated access token continues Bob's existing SQL connection.
     let response = client
         .post(format!("{url}/token"))
         .form(&[
@@ -2365,8 +2352,11 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
         &client,
         &url,
         &bob_access,
-        Some(&bob_session),
-        &json!({"jsonrpc":"2.0","id":30,"method":"ping"}),
+        &common::tool_request(
+            30,
+            "sql_exec",
+            json!({"sql":"SELECT 1","connection_id":bob_session}),
+        ),
     )
     .send()
     .await?;
@@ -2383,12 +2373,12 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
         &new_access,
         &bob_session,
         31,
-        "SELECT i FROM flow",
+        "SELECT i FROM local_copy INTERSECT SELECT i FROM flow",
     )
     .await?;
     ensure!(
         common::tool_text(&resumed).contains("[[42]]"),
-        "rotated token lost its MCP session: {resumed}"
+        "rotated token lost its SQL connection: {resumed}"
     );
 
     // Replaying the superseded refresh token is treated as theft, not as a
@@ -2410,8 +2400,11 @@ async fn test_full_sqlite_flow(dir: &Path) -> Result<()> {
         &client,
         &url,
         &new_access,
-        Some(&bob_session),
-        &json!({"jsonrpc":"2.0","id":32,"method":"ping"}),
+        &common::tool_request(
+            32,
+            "sql_exec",
+            json!({"sql":"SELECT 1","connection_id":bob_session}),
+        ),
     )
     .send()
     .await?;

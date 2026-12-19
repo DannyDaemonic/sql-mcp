@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use futures_util::FutureExt;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Row};
 use zeroize::Zeroizing;
@@ -19,7 +18,7 @@ pub(in crate::driver) async fn verify(
     let conn = Conn::new(opts)
         .await
         .context("failed to connect to the database")?;
-    let mut connection = VerificationConnection(Some(conn));
+    let mut connection = super::PendingConnection(Some(conn));
     let conn = connection.0.as_mut().unwrap();
     verify_password_account(conn, &credentials.user).await?;
     if read_only {
@@ -28,19 +27,6 @@ pub(in crate::driver) async fn verify(
             .map_err(OAuthLoginError::ReadOnly)?;
     }
     Ok(())
-}
-
-struct VerificationConnection(Option<Conn>);
-
-impl Drop for VerificationConnection {
-    fn drop(&mut self) {
-        // mysql_async's normal Drop may schedule a background task to drain a
-        // result. disconnect sets the disconnected flag before its first I/O,
-        // so polling it once closes the socket even if the result is stalled.
-        if let Some(conn) = self.0.take() {
-            let _ = conn.disconnect().now_or_never();
-        }
-    }
 }
 
 pub(super) async fn verify_password_account(conn: &mut Conn, username: &str) -> Result<()> {

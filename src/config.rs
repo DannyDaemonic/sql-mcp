@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::oauth::url::{authority_host, is_header_value_safe, is_loopback_host, root_origin};
 
 /// Treat a `0` seconds setting as "disabled" (`None`), otherwise a `Duration`.
-fn secs_or_none(secs: u64) -> Option<Duration> {
+pub(crate) fn secs_or_none(secs: u64) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs))
 }
 
@@ -47,6 +47,15 @@ pub struct DatabaseConfig {
     /// never below it.
     #[serde(default)]
     pub read_only: bool,
+
+    #[serde(default = "default_allow_persistent_connections")]
+    pub allow_persistent_connections: bool,
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default = "default_session_idle_timeout")]
+    pub session_idle_timeout: u64,
+    #[serde(default = "default_eviction_grace")]
+    pub eviction_grace: u64,
 
     #[serde(default = "default_max_request_bytes")]
     pub max_request_bytes: usize,
@@ -96,10 +105,7 @@ pub struct HttpConfig {
     pub api_header: String,
     pub api_keys: Vec<ApiKey>,
     pub oauth: Option<OAuthConfig>,
-    pub max_sessions: usize,
     pub request_body_timeout: Duration,
-    pub session_idle_timeout: Option<Duration>,
-    pub eviction_grace: Option<Duration>,
 }
 
 pub struct ApiKey {
@@ -315,14 +321,8 @@ struct HttpInput {
     listen: String,
     #[serde(default)]
     trusted_proxy_headers: bool,
-    #[serde(default = "default_max_sessions")]
-    max_sessions: usize,
     #[serde(default = "default_request_body_timeout")]
     request_body_timeout: u64,
-    #[serde(default = "default_session_idle_timeout")]
-    session_idle_timeout: u64,
-    #[serde(default = "default_eviction_grace")]
-    eviction_grace: u64,
     #[serde(default)]
     api_key: Option<toml::Table>,
     #[serde(default)]
@@ -413,6 +413,19 @@ fn resolve(input: ConfigInput, force_read_only: bool) -> Result<Config> {
     database.read_only = database.read_only || force_read_only;
     let floor = database.read_only;
 
+    if database.max_sessions == 0 {
+        bail!("database.max_sessions must be at least 1");
+    }
+    if database.allow_persistent_connections
+        && database.session_idle_timeout == 0
+        && database.eviction_grace == 0
+    {
+        bail!(
+            "database.session_idle_timeout and database.eviction_grace cannot both be 0 \
+             when persistent connections are enabled. Idle connections could occupy every slot indefinitely"
+        );
+    }
+
     match &mut database.backend {
         BackendConfig::Mysql(net) | BackendConfig::Mariadb(net) | BackendConfig::Postgres(net) => {
             // PostgreSQL also accepts case-sensitive Unix socket directories.
@@ -422,6 +435,14 @@ fn resolve(input: ConfigInput, force_read_only: bool) -> Result<Config> {
             net.validate()?
         }
         BackendConfig::Sqlite(sqlite) => {
+            // SQLite opens a private temporary database for an empty name.
+            // Its committed data would disappear with the first fresh call.
+            if sqlite.path.as_os_str().is_empty() {
+                bail!(
+                    "database.path cannot be empty for SQLite. Use a file path, or set \
+                     path = \":memory:\" and omit create"
+                );
+            }
             if sqlite.is_memory() && sqlite.create {
                 bail!("create = true is meaningless with path = \":memory:\"; remove it");
             }
@@ -497,18 +518,8 @@ fn resolve_http(http: HttpInput, backend: &BackendConfig, floor: bool) -> Result
             http.listen
         )
     })?;
-    if http.max_sessions == 0 {
-        bail!("http.max_sessions must be at least 1");
-    }
     if http.request_body_timeout == 0 {
         bail!("http.request_body_timeout must be at least 1 second");
-    }
-    if http.session_idle_timeout == 0 && http.eviction_grace == 0 {
-        bail!(
-            "http.session_idle_timeout and http.eviction_grace cannot both be 0: idle sessions \
-             would never be reclaimed, locking out new sessions once max_sessions is full; set \
-             at least one nonzero"
-        );
     }
     if http.trusted_proxy_headers && !listen.ip().is_loopback() {
         bail!(
@@ -537,10 +548,7 @@ fn resolve_http(http: HttpInput, backend: &BackendConfig, floor: bool) -> Result
         api_header,
         api_keys,
         oauth,
-        max_sessions: http.max_sessions,
         request_body_timeout: Duration::from_secs(http.request_body_timeout),
-        session_idle_timeout: secs_or_none(http.session_idle_timeout),
-        eviction_grace: secs_or_none(http.eviction_grace),
     })
 }
 
@@ -629,9 +637,11 @@ fn validate_api_key_header(value: &str) -> Result<String> {
         "content-type",
         "host",
         "origin",
-        // Sent on every MCP request, so an api key here could never match.
+        // Reserved for MCP protocol and routing metadata.
         "mcp-protocol-version",
         "mcp-session-id",
+        "mcp-method",
+        "mcp-name",
         "te",
         "trailer",
         "transfer-encoding",
@@ -640,7 +650,7 @@ fn validate_api_key_header(value: &str) -> Result<String> {
         "x-forwarded-for",
         "x-real-ip",
     ];
-    if RESERVED.contains(&header.as_str()) {
+    if RESERVED.contains(&header.as_str()) || header.starts_with("mcp-param-") {
         bail!("http.api_key.header {value:?} is reserved for HTTP/MCP protocol handling");
     }
     Ok(header)
@@ -1170,6 +1180,10 @@ fn default_max_response_bytes() -> u64 {
     256 * 1024
 }
 
+fn default_allow_persistent_connections() -> bool {
+    true
+}
+
 fn default_max_sessions() -> usize {
     16
 }
@@ -1264,6 +1278,10 @@ const ROOT_KEYS: &[&str] = &["database", "stdio", "http"];
 const DATABASE_KEYS: &[&str] = &[
     "driver",
     "read_only",
+    "allow_persistent_connections",
+    "max_sessions",
+    "session_idle_timeout",
+    "eviction_grace",
     "max_request_bytes",
     "max_rows",
     "max_cell_bytes",
@@ -1281,10 +1299,7 @@ const STDIO_SQLITE_KEYS: &[&str] = &["read_only"];
 const HTTP_KEYS: &[&str] = &[
     "listen",
     "trusted_proxy_headers",
-    "max_sessions",
     "request_body_timeout",
-    "session_idle_timeout",
-    "eviction_grace",
     "api_key",
     "oauth",
 ];
@@ -1563,7 +1578,7 @@ fn check_permissions(_path: &Path) -> Result<()> {
 
 fn print_help() {
     eprintln!(concat!(
-        "sql-mcp: minimal MCP server exposing a single sql_exec(sql) tool.\n",
+        "sql-mcp: minimal MCP server for sql_exec(sql) with optional SQL sessions.\n",
         "\n",
         "USAGE:\n",
         "    sql-mcp [--config <path>] [--read-only]\n",
@@ -1587,6 +1602,8 @@ fn print_help() {
         "for network backends, or path (and optional create = true, or\n",
         "path = \":memory:\") for sqlite. Optional read_only = true and caps\n",
         "(max_request_bytes, max_rows, max_cell_bytes, max_response_bytes).\n",
+        "Each call uses a fresh connection by default. To disable sql_session,\n",
+        "set allow_persistent_connections = false under [database].\n",
         "Requests default to 64 MiB. Set any cap to 0 to disable it.\n",
         "\n",
         "Exactly one transport section is required. [stdio] serves a local agent over\n",
@@ -1596,7 +1613,7 @@ fn print_help() {
         "password, optional read_only) and/or OAuth ([http.oauth]). Each principal\n",
         "brings its own database account; per-principal read_only tightens the\n",
         "[database] floor, never loosens it. Set [http] request_body_timeout in\n",
-        "seconds for MCP uploads after initialization (default 120, minimum 1).\n",
+        "seconds for all MCP uploads (default 120, minimum 1).\n",
         "\n",
         "Unknown keys are an error. Store API keys and static credentials in this\n",
         "0600 file. OAuth users enter their credentials on the sign-in page.",
@@ -1686,6 +1703,10 @@ mod tests {
             parse("[database]\ndriver = \"mysql\"\nhost = \"h\"\n[stdio]\nuser = \"u\"").unwrap();
         assert!(!config.database.read_only);
         assert_eq!(config.database.max_request_bytes, 64 * 1024 * 1024);
+        assert!(config.database.allow_persistent_connections);
+        assert_eq!(config.database.max_sessions, 16);
+        assert_eq!(config.database.session_idle_timeout, 28_800);
+        assert_eq!(config.database.eviction_grace, 300);
         assert_eq!(config.database.max_rows, 1000);
         assert_eq!(config.database.max_cell_bytes, 16 * 1024);
         assert_eq!(config.database.max_response_bytes, 256 * 1024);
@@ -1789,10 +1810,7 @@ mod tests {
         let b = &http.api_keys[1];
         assert!(!b.read_only);
         assert_eq!(b.credentials.as_ref().unwrap().password.expose_secret(), "");
-        assert_eq!(http.max_sessions, 16);
         assert_eq!(http.request_body_timeout, Duration::from_secs(120));
-        assert_eq!(http.session_idle_timeout.unwrap().as_secs(), 28_800);
-        assert_eq!(http.eviction_grace.unwrap().as_secs(), 300);
     }
 
     #[test]
@@ -1927,6 +1945,9 @@ password_hash = "$sentinel-secret"
 
         for reserved in [
             "mcp-session-id",
+            "Mcp-Method",
+            "mcp-name",
+            "mcp-param-sql",
             "accept",
             "content-type",
             // Sent on every MCP request, so an api key here can never match.
@@ -2560,6 +2581,24 @@ password_hash = "$sentinel-secret"
     }
 
     #[test]
+    fn sqlite_rejects_private_temporary_databases() {
+        for transport in [
+            "[stdio]".to_string(),
+            format!("[http]\nlisten = '127.0.0.1:0'\n[http.api_key.a]\nkey = '{KEY}'"),
+        ] {
+            for create in [false, true] {
+                let err = parse_err(&format!(
+                    "[database]\ndriver = 'sqlite'\npath = ''\ncreate = {create}\n{transport}"
+                ));
+                assert!(
+                    err.contains("database.path") && err.contains(":memory:"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn memory_and_create_interact_with_principals() {
         // Floor rules unchanged.
         let err = parse_err(
@@ -2612,6 +2651,42 @@ password_hash = "$sentinel-secret"
     }
 
     #[test]
+    fn connection_limits_apply_to_both_transports() {
+        for transport in [
+            "[stdio]".to_string(),
+            format!("[http]\nlisten = '127.0.0.1:0'\n[http.api_key.a]\nkey = '{KEY}'"),
+        ] {
+            let cfg = |extra: &str| {
+                parse(&format!(
+                    "[database]\ndriver = 'sqlite'\npath = ':memory:'\n{extra}\n{transport}"
+                ))
+            };
+            let err = cfg("max_sessions = 0").unwrap_err();
+            assert!(err.to_string().contains("at least 1"), "{err}");
+            let cfg_off = "session_idle_timeout = 0\neviction_grace = 0";
+            let err = cfg(cfg_off).unwrap_err();
+            assert!(err.to_string().contains("cannot both be 0"), "{err}");
+            assert!(
+                !cfg(&format!("{cfg_off}\nallow_persistent_connections = false"))
+                    .unwrap()
+                    .database
+                    .allow_persistent_connections
+            );
+            assert_eq!(
+                cfg("session_idle_timeout = 0")
+                    .unwrap()
+                    .database
+                    .session_idle_timeout,
+                0
+            );
+            assert_eq!(
+                cfg("eviction_grace = 0").unwrap().database.eviction_grace,
+                0
+            );
+        }
+    }
+
+    #[test]
     fn http_plumbing_validation_is_preserved() {
         let cfg = |extra: &str| {
             parse(&format!(
@@ -2621,21 +2696,17 @@ password_hash = "$sentinel-secret"
             ))
         };
 
-        let http = http_config(cfg("session_idle_timeout = 0\neviction_grace = 300").unwrap());
-        assert!(http.session_idle_timeout.is_none());
-        assert_eq!(http.eviction_grace.unwrap().as_secs(), 300);
-
+        for setting in [
+            "max_sessions",
+            "session_idle_timeout",
+            "eviction_grace",
+            "allow_persistent_connections",
+        ] {
+            let err = format!("{:#}", cfg(&format!("{setting} = 1")).unwrap_err());
+            assert!(err.contains("[database]"), "{err}");
+        }
         let http = http_config(cfg("trusted_proxy_headers = true").unwrap());
         assert!(http.trusted_proxy_headers);
-
-        let err = format!(
-            "{:#}",
-            cfg("session_idle_timeout = 0\neviction_grace = 0").unwrap_err()
-        );
-        assert!(err.contains("cannot both be 0"), "{err}");
-
-        let err = format!("{:#}", cfg("max_sessions = 0").unwrap_err());
-        assert!(err.contains("at least 1"), "{err}");
 
         let err = format!("{:#}", cfg("request_body_timeout = 0").unwrap_err());
         assert!(

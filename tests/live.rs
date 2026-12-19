@@ -109,12 +109,15 @@ async fn mysql_mariadb_live_suite() -> Result<()> {
     test_22_temp_table(&cfg.mysql_root)
         .await
         .context("test 22: temp table persistence")?;
-    test_23_kill_reconnect(&cfg.mysql_root, &mysql)
+    test_abandoned_transactions(&cfg.mysql_root).await?;
+    test_abandoned_transactions(&cfg.maria_root).await?;
+    test_23_killed_connection(&cfg.maria_root, &maria).await?;
+    test_23_killed_connection(&cfg.mysql_root, &mysql)
         .await
-        .context("test 23: killed connection reconnect")?;
-    test_24_restart_reconnect(&cfg.mysql_root, &mysql_container, &mysql)
+        .context("test 23: killed connection")?;
+    test_24_restart(&cfg.mysql_root, &mysql_container, &mysql)
         .await
-        .context("test 24: container restart reconnect")?;
+        .context("test 24: container restart")?;
     #[cfg(unix)]
     test_25_config_mode(&cfg.mysql_root)
         .await
@@ -180,7 +183,7 @@ async fn test_oauth_password_accounts(dir: &Path, db: &DbInstance, driver: &str)
     let access = rotated["access_token"]
         .as_str()
         .context("rotated access token")?;
-    let session = bearer_mcp_initialize(&client, &server.url, access).await?;
+    let session = bearer_mcp_open(&client, &server.url, access).await?;
     let identity = bearer_mcp_sql(
         &client,
         &server.url,
@@ -218,7 +221,7 @@ async fn test_oauth_password_accounts(dir: &Path, db: &DbInstance, driver: &str)
                 obtain_tokens(&client, &server.url, &client_id, "writer", "wpw", false)
                     .await
                     .with_context(|| format!("sign in with {plugin}"))?;
-            let session = bearer_mcp_initialize(&client, &server.url, &token).await?;
+            let session = bearer_mcp_open(&client, &server.url, &token).await?;
             let result = bearer_mcp_sql(
                 &client,
                 &server.url,
@@ -238,8 +241,15 @@ async fn test_oauth_password_accounts(dir: &Path, db: &DbInstance, driver: &str)
         admin.query_drop(
             "ALTER USER 'writer'@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('wpw') OR unix_socket",
         ).await?;
-        let next = bearer_mcp_initialize(&client, &server.url, access).await?;
-        let refused = bearer_mcp_sql(&client, &server.url, access, &next, 3, "SELECT 1").await?;
+        let refused = bearer_mcp_tool(
+            &client,
+            &server.url,
+            access,
+            3,
+            "sql_session",
+            json!({"action":"open"}),
+        )
+        .await?;
         ensure!(
             tool_is_error(&refused)
                 && tool_text(&refused).contains("does not require a supported password"),
@@ -684,11 +694,12 @@ async fn test_7_multi_statement_success(config: &Path) -> Result<()> {
 
 async fn test_8_poison_check(config: &Path) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
+    let handle = mcp.open().await?;
     let first = tool_payload(
-        &mcp.call("SELECT 1 AS ok; SELECT * FROM nonexistent")
+        &mcp.exec(&handle, "SELECT 1 AS ok; SELECT * FROM nonexistent")
             .await?,
     )?;
-    let second_response = mcp.call("SELECT 42 AS fine").await?;
+    let second_response = mcp.exec(&handle, "SELECT 42 AS fine").await?;
     let second = tool_payload(&second_response).with_context(|| {
         format!("critical: follow-up failed because of previous call; response={second_response}")
     })?;
@@ -708,12 +719,13 @@ async fn test_8_poison_check(config: &Path) -> Result<()> {
 
 async fn test_9_first_statement_error_isolation(config: &Path) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
-    let first = mcp.call("SELECT * FROM nonexistent").await?;
+    let handle = mcp.open().await?;
+    let first = mcp.exec(&handle, "SELECT * FROM nonexistent").await?;
     ensure!(
         tool_is_error(&first) && tool_text(&first).contains("SQL error"),
         "first call should be a tool error: {first}"
     );
-    let second_response = mcp.call("SELECT 1").await?;
+    let second_response = mcp.exec(&handle, "SELECT 1").await?;
     let second = tool_payload(&second_response).with_context(|| {
         format!(
             "critical: follow-up failed because of previous SQL error; response={second_response}"
@@ -737,8 +749,9 @@ async fn test_10_stored_procedure_multi_sets(config: &Path) -> Result<()> {
 
 async fn test_11_max_rows(config: &Path) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
-    let first = tool_payload(&mcp.call("SELECT * FROM ten_rows").await?)?;
-    let second_response = mcp.call("SELECT 1").await?;
+    let handle = mcp.open().await?;
+    let first = tool_payload(&mcp.exec(&handle, "SELECT * FROM ten_rows").await?)?;
+    let second_response = mcp.exec(&handle, "SELECT 1").await?;
     let second = tool_payload(&second_response).with_context(|| {
         format!("critical: follow-up after max_rows truncation failed: {second_response}")
     })?;
@@ -751,8 +764,9 @@ async fn test_11_max_rows(config: &Path) -> Result<()> {
 
 async fn test_12_big_drain(config: &Path) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
+    let handle = mcp.open().await?;
     let set_depth = mcp
-        .call("SET SESSION cte_max_recursion_depth = 200000")
+        .exec(&handle, "SET SESSION cte_max_recursion_depth = 200000")
         .await?;
     ensure!(
         !tool_is_error(&set_depth),
@@ -762,13 +776,13 @@ async fn test_12_big_drain(config: &Path) -> Result<()> {
 
     let started = Instant::now();
     let (big_response, peak_rss) = mcp
-        .call_with_rss(
+        .call_with_rss(&handle,
             "WITH RECURSIVE n AS (SELECT 1 i UNION ALL SELECT i+1 FROM n WHERE i < 200000) SELECT i, REPEAT('x', 100) FROM n",
             BIG_DRAIN_TIMEOUT,
         )
         .await?;
     let big = tool_payload(&big_response)?;
-    let follow_response = mcp.call("SELECT 1").await?;
+    let follow_response = mcp.exec(&handle, "SELECT 1").await?;
     let follow = tool_payload(&follow_response).with_context(|| {
         format!("critical: follow-up after big drain failed: {follow_response}")
     })?;
@@ -877,8 +891,11 @@ async fn test_20_mode_env_and_writer_normal(config: &Path) -> Result<()> {
 
 async fn test_21_session_variable(config: &Path) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
-    let _ = tool_payload(&mcp.call("SET @x := 41").await?)?;
-    let payload = tool_payload(&mcp.call("SELECT @x + 1 AS v").await?)?;
+    let handle = mcp.open().await?;
+    let _ = tool_payload(&mcp.exec(&handle, "SET @x := 41").await?)?;
+    let payload = tool_payload(&mcp.exec(&handle, "SELECT @x + 1 AS v").await?)?;
+    let fresh = tool_payload(&mcp.call("SELECT @x").await?)?;
+    ensure!(first_rows(&fresh)[0][0].is_null());
     mcp.close().await?;
     ensure!(payload["result_sets"][0]["rows"] == json!([[42]]));
     Ok(())
@@ -886,17 +903,23 @@ async fn test_21_session_variable(config: &Path) -> Result<()> {
 
 async fn test_22_temp_table(config: &Path) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
-    let _ = tool_payload(&mcp.call("CREATE TEMPORARY TABLE tt (a INT)").await?)?;
-    let _ = tool_payload(&mcp.call("INSERT INTO tt VALUES (7)").await?)?;
-    let payload = tool_payload(&mcp.call("SELECT * FROM tt").await?)?;
+    let handle = mcp.open().await?;
+    let _ = tool_payload(
+        &mcp.exec(&handle, "CREATE TEMPORARY TABLE tt (a INT)")
+            .await?,
+    )?;
+    let _ = tool_payload(&mcp.exec(&handle, "INSERT INTO tt VALUES (7)").await?)?;
+    let payload = tool_payload(&mcp.exec(&handle, "SELECT * FROM tt").await?)?;
+    ensure!(tool_is_error(&mcp.call("SELECT * FROM tt").await?));
     mcp.close().await?;
     ensure!(payload["result_sets"][0]["rows"] == json!([[7]]));
     Ok(())
 }
 
-async fn test_23_kill_reconnect(config: &Path, db: &DbInstance) -> Result<()> {
+async fn test_23_killed_connection(config: &Path, db: &DbInstance) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
-    let id_payload = tool_payload(&mcp.call("SELECT CONNECTION_ID() AS id").await?)?;
+    let handle = mcp.open().await?;
+    let id_payload = tool_payload(&mcp.exec(&handle, "SELECT CONNECTION_ID() AS id").await?)?;
     let id = id_payload["result_sets"][0]["rows"][0][0]
         .as_u64()
         .context("connection id")?;
@@ -904,10 +927,19 @@ async fn test_23_kill_reconnect(config: &Path, db: &DbInstance) -> Result<()> {
     killer.query_drop(format!("KILL {id}")).await?;
     killer.disconnect().await?;
 
-    let lost = mcp.call("SELECT 1").await?;
+    let lost = mcp.exec(&handle, "SELECT 1").await?;
     ensure!(tool_is_error(&lost));
-    ensure!(tool_text(&lost).contains("re-established on the next call"));
-    let follow_response = mcp.call("SELECT 1").await?;
+    ensure!(tool_text(&lost).contains("state was lost"), "{lost}");
+    for _ in 0..2 {
+        let stale = mcp.exec(&handle, "SELECT 1").await?;
+        ensure!(
+            tool_is_error(&stale) && tool_text(&stale).contains("not executed"),
+            "{stale}"
+        );
+    }
+    let replacement = mcp.open().await?;
+    ensure!(replacement != handle);
+    let follow_response = mcp.exec(&replacement, "SELECT 1").await?;
     let follow = tool_payload(&follow_response).with_context(|| {
         format!("critical: call after killed-connection advisory failed: {follow_response}")
     })?;
@@ -916,20 +948,30 @@ async fn test_23_kill_reconnect(config: &Path, db: &DbInstance) -> Result<()> {
     Ok(())
 }
 
-async fn test_24_restart_reconnect(
+async fn test_24_restart(
     config: &Path,
     container: &ContainerAsync<GenericImage>,
     db: &DbInstance,
 ) -> Result<()> {
     let mut mcp = McpSession::start(config).await?;
+    let handle = mcp.open().await?;
     container.stop().await.context("stop MySQL container")?;
     container.start().await.context("start MySQL container")?;
     wait_for_db(db).await?;
 
-    let lost = mcp.call("SELECT 1").await?;
+    let lost = mcp.exec(&handle, "SELECT 1").await?;
     ensure!(tool_is_error(&lost));
-    ensure!(tool_text(&lost).contains("re-established on the next call"));
-    let follow_response = mcp.call("SELECT 1").await?;
+    ensure!(tool_text(&lost).contains("state was lost"), "{lost}");
+    for _ in 0..2 {
+        let stale = mcp.exec(&handle, "SELECT 1").await?;
+        ensure!(
+            tool_is_error(&stale) && tool_text(&stale).contains("not executed"),
+            "{stale}"
+        );
+    }
+    let replacement = mcp.open().await?;
+    ensure!(replacement != handle);
+    let follow_response = mcp.exec(&replacement, "SELECT 1").await?;
     let follow = tool_payload(&follow_response).with_context(|| {
         format!("critical: call after container restart advisory failed: {follow_response}")
     })?;
@@ -986,6 +1028,35 @@ async fn test_31_mariadb_smoke(root_config: &Path, ro_config: &Path) -> Result<(
     test_2_to_5_type_mapping(root_config).await?;
     test_7_multi_statement_success(root_config).await?;
     test_8_poison_check(root_config).await?;
+    test_21_session_variable(root_config).await?;
+    test_22_temp_table(root_config).await?;
     test_16_read_only_ro(ro_config, "mariadb").await?;
+    Ok(())
+}
+
+async fn test_abandoned_transactions(config: &Path) -> Result<()> {
+    let mut mcp = McpSession::start(config).await?;
+    tool_payload(
+        &mcp.call("CREATE TABLE abandoned (n INT) ENGINE=InnoDB")
+            .await?,
+    )?;
+    tool_payload(&mcp.call("BEGIN; INSERT INTO abandoned VALUES (1)").await?)?;
+    let handle = mcp.open().await?;
+    let partial = tool_payload(
+        &mcp.exec(
+            &handle,
+            "BEGIN; INSERT INTO abandoned VALUES (2); SELECT * FROM missing",
+        )
+        .await?,
+    )?;
+    ensure!(partial["error"].is_string(), "{partial}");
+    tool_payload(
+        &mcp.exec(&handle, "ROLLBACK; BEGIN; INSERT INTO abandoned VALUES (3)")
+            .await?,
+    )?;
+    mcp.close_connection(&handle).await?;
+    let count = tool_payload(&mcp.call("SELECT count(*) FROM abandoned").await?)?;
+    ensure!(first_rows(&count)[0][0] == 0, "{count}");
+    mcp.close().await?;
     Ok(())
 }

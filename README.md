@@ -82,13 +82,11 @@ password = "..."
 for stdio or API key connections in plain text. On Unix, sql-mcp rejects
 configs accessible to the group or other users.
 
-After sign-in or startup validation, HTTP sessions decrypt database passwords
-only to open a connection. Stdio retains one password for reconnects, and
-database drivers can keep their own copies.
+After sign-in or startup validation, HTTP decrypts database passwords only
+to open connections. Stdio retains its password for new connections.
+Database drivers can keep their own copies.
 
 Unknown keys, flags and contradictory settings also stop startup.
-When upgrading, move `user` and `password` out of `[database]` and replace
-`[http]`'s old `token` or `tokens` with named API keys.
 
 ## Run
 
@@ -231,21 +229,21 @@ three-second deadline. These limits do not apply to user SQL.
 
 `[database] max_request_bytes` defaults to 64 MiB (67,108,864 bytes) for
 both transports. It counts the entire JSON message, including escaping
-and the line ending on stdio. HTTP applies the cap to the request body
-after initialization. Set it to `0` to disable the cap. Larger requests
+and the line ending on stdio. HTTP applies the cap to every MCP POST
+body. Set it to `0` to disable the cap. Larger requests
 use more memory, and your database or proxy may impose a lower limit.
 
-For HTTP, `[http] request_body_timeout` defaults to 120 seconds per upload
-after initialization. See the [HTTP guide](docs/http.md#request-limits)
-for timing and initialization limits.
+For HTTP, `[http] request_body_timeout` defaults to 120 seconds per
+[MCP upload](docs/http.md#request-limits).
 
 ## Query results
 
 - Send multiple statements separated by semicolons. Results arrive in order.
   A later failure returns an `error` alongside earlier results.
-- Each MCP session keeps its own connection across calls. If it drops or is
-  evicted, the next call reports lost state and a later one reconnects.
-  sql-mcp never silently retries SQL. Stdio has no inactivity timeout.
+- Each call uses a fresh connection by default. For transactions, temporary
+  tables or settings that span calls, use [`sql_session`](docs/http.md#sessions-and-capacity)
+  to open a connection and pass its `connection_id` to `sql_exec`. Use
+  `sql_session` to check or close it.
 - Under `[database]`, `max_rows` defaults to 1,000 per result set,
   `max_cell_bytes` to 16 KiB per value and `max_response_bytes` to 256 KiB
   overall. Set a cap to `0` to disable it. Look for `"truncated": true` or

@@ -47,7 +47,7 @@ pub(in crate::driver) async fn verify_oauth(
     Ok(())
 }
 
-/// Recheck the method on every socket, including OAuth reconnects.
+/// Recheck the method on every socket, including new connections using OAuth.
 pub(super) async fn connect(
     params: &NetParams,
     credentials: impl std::borrow::Borrow<Credentials>,

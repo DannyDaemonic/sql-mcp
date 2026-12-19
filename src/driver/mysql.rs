@@ -1,9 +1,11 @@
 use super::SessionAccess;
 use anyhow::{Context, Result, bail};
+use futures_util::FutureExt;
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::*;
 use mysql_async::{Column, Conn, OptsBuilder, SslOpts, Value};
 use secrecy::ExposeSecret;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -23,8 +25,20 @@ const BINARY_CHARSET: u16 = 63;
 
 const DEFAULT_PORT: u16 = 3306;
 
+struct PendingConnection(Option<Conn>);
+
+impl Drop for PendingConnection {
+    fn drop(&mut self) {
+        // mysql_async's normal Drop may schedule a background task to drain a
+        // result. disconnect sets the disconnected flag before its first I/O,
+        // so polling it once closes the socket even if the result is stalled.
+        if let Some(conn) = self.0.take() {
+            let _ = conn.disconnect().now_or_never();
+        }
+    }
+}
+
 pub struct MySqlDriver {
-    // SessionDriver replaces this entire driver after connection loss.
     conn: Mutex<Option<Conn>>,
     profile: &'static BackendProfile,
     read_only: bool,
@@ -41,14 +55,15 @@ impl MySqlDriver {
         let opts = connection_options(config, credentials.borrow(), oauth)?;
         let username = oauth.then(|| credentials.borrow().user.clone());
         drop(credentials);
-        let mut conn = Conn::new(opts)
+        let conn = Conn::new(opts)
             .await
             .context("failed to connect to the database")?;
+        let mut pending = PendingConnection(Some(conn));
         if let Some(username) = username {
-            oauth::verify_password_account(&mut conn, &username).await?;
+            oauth::verify_password_account(pending.0.as_mut().unwrap(), &username).await?;
         }
         Ok(Self {
-            conn: Mutex::new(Some(conn)),
+            conn: Mutex::new(pending.0.take()),
             profile,
             read_only,
         })
@@ -137,16 +152,12 @@ async fn assert_read_only_conn(conn: &mut Conn) -> Result<()> {
 
 #[async_trait::async_trait]
 impl Driver for MySqlDriver {
+    async fn shutdown(self: Arc<Self>) {
+        drop(PendingConnection(self.conn.lock().await.take()));
+    }
+
     fn name(&self) -> &'static str {
         self.profile.name()
-    }
-
-    fn introspection_hint(&self) -> &'static str {
-        self.profile.introspection_hint()
-    }
-
-    fn exec_notes(&self) -> &'static str {
-        self.profile.exec_notes()
     }
 
     fn connection_closed(&self) -> bool {
@@ -172,13 +183,13 @@ impl Driver for MySqlDriver {
         };
         let Some(conn) = guard.as_mut().filter(|conn| !conn.is_disconnected()) else {
             *guard = None;
-            bail!(self.profile.connection_lost(self.read_only));
+            bail!(self.profile.lost_before_dispatch(self.read_only));
         };
         access.check().await?;
+        access.mark_dispatched();
         match run_query(conn, sql, limits).await {
             Ok(output) => Ok(output),
-            // The connection is broken: drop it so the next call reconnects, and never
-            // silently retry the statement; if it was a write, a retry could run it twice.
+            // Never retry. A write could run twice.
             Err(e) if e.is_fatal() => {
                 *guard = None;
                 Err(anyhow::Error::new(e).context(self.profile.connection_lost(self.read_only)))

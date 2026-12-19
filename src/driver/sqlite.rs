@@ -74,6 +74,15 @@ impl SqliteDriver {
         };
         let mut conn = Connection::open_with_flags(target, flags)
             .with_context(|| format!("failed to open {target_name}"))?;
+        // Bundled SQLite also interprets file: URIs, including mode=memory
+        // and the memdb VFS. Only the configured :memory: database has a
+        // keeper across fresh calls. Let SQLite resolve the actual filename.
+        if !config.is_memory() && conn.path() == Some("") {
+            bail!(
+                "database.path opened a temporary SQLite database. Use a file path, \
+                 or set path = \":memory:\" and omit create"
+            );
+        }
 
         // Plain VACUUM compiles an internal ATTACH of an anonymous database
         // when stepped. User SQL is always prepared with ATTACH denied, and
@@ -112,14 +121,6 @@ impl SqliteDriver {
 impl Driver for SqliteDriver {
     fn name(&self) -> &'static str {
         self.profile.name()
-    }
-
-    fn introspection_hint(&self) -> &'static str {
-        self.profile.introspection_hint()
-    }
-
-    fn exec_notes(&self) -> &'static str {
-        self.profile.exec_notes()
     }
 
     fn enforces_read_only_at_connection(&self) -> bool {
@@ -164,6 +165,8 @@ fn run_batch(
         let access_before = access.check_blocking();
         if access_before.is_err() {
             phase.store(DENY_ALL, Ordering::Relaxed);
+        } else {
+            access.mark_dispatched();
         }
         let next = batch.next().transpose();
         phase.store(PREPARING, Ordering::Relaxed);
@@ -297,6 +300,30 @@ mod tests {
     fn memory_driver() -> SqliteDriver {
         let config: SqliteConfig = toml::from_str("path = \":memory:\"").unwrap();
         SqliteDriver::connect(&config, &SQLITE_PROFILE, false, None).unwrap()
+    }
+
+    #[test]
+    fn sqlite_uris_cannot_silently_open_a_temporary_database() {
+        let open = |path| {
+            let config = SqliteConfig { path, create: true };
+            SqliteDriver::connect(&config, &SQLITE_PROFILE, false, None)
+        };
+        for uri in [
+            "file:",
+            "file::memory:?cache=shared",
+            "file:temp?mode=memory",
+            "file:temp?vfs=memdb",
+        ] {
+            let Err(error) = open(uri.into()) else {
+                panic!("unexpected temporary database for {uri}");
+            };
+            assert!(error.to_string().contains(":memory:"), "{uri}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let uri = url::Url::from_file_path(&path).unwrap();
+        open(uri.as_str().into()).unwrap();
+        assert!(path.exists());
     }
 
     const NO_LIMITS: Limits = Limits {

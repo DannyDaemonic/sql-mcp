@@ -88,7 +88,7 @@ pub struct OAuthRuntime {
     pool: Arc<ConnectionPool>,
 }
 
-/// The continuing authority for an MCP session. Only the grant identity
+/// The continuing authority for a SQL connection. Only the grant identity
 /// survives refresh, so queued SQL must not depend on the old token hash.
 pub(crate) struct SessionGrant {
     pub(crate) principal_id: String,
@@ -962,7 +962,7 @@ async fn verify_sign_in(
             // Reserve before the whitelist check so a full pool declines every
             // name alike: a whitelisted name must not be the only kind that
             // escapes the failure count.
-            let Some(_permit) = runtime.pool.try_reserve_verification() else {
+            let Some(_permit) = runtime.pool.try_reserve_verification().await else {
                 return Ok(SignIn::Declined(GENERIC_SIGN_IN_ERROR.into()));
             };
             // Check the whitelist before touching the database. Authenticating
@@ -1014,11 +1014,15 @@ async fn verify_sign_in(
             // Counted although the password was right: the message is
             // generic, so exempting it would confirm the password through the
             // lockout instead.
-            if let Err(error) = runtime.factory.connect_as(None, read_only).await {
-                eprintln!("[sql-mcp] oauth sign-in for sqlite user {username:?} failed: {error:#}");
-                return Ok(SignIn::Refused(GENERIC_SIGN_IN_ERROR.into()));
+            match runtime.factory.connect_as(None, read_only).await {
+                Ok(driver) => driver.shutdown().await,
+                Err(error) => {
+                    eprintln!(
+                        "[sql-mcp] oauth sign-in for sqlite user {username:?} failed: {error:#}"
+                    );
+                    return Ok(SignIn::Refused(GENERIC_SIGN_IN_ERROR.into()));
+                }
             }
-
             let dek = crypto::new_dek();
             Ok(SignIn::Allowed {
                 cred_ciphertext: crypto::encrypt_fingerprint(&dek, &fingerprint)?,
@@ -1307,7 +1311,7 @@ fn issue_token_pair(family: &str, dek: &[u8]) -> IssuedTokenPair {
 }
 
 /// Authenticate the grant without opening a network password. Only a
-/// post-upload check for an existing session needs to hand off a key.
+/// post-upload check needs to hand off a one-use key.
 pub async fn resolve_access(
     runtime: &Arc<OAuthRuntime>,
     token: &str,

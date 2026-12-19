@@ -15,11 +15,7 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 mod common;
-use common::{
-    HttpServer, bearer_mcp_initialize, bearer_mcp_post, bearer_mcp_sql, ensure_refused,
-    initialize_request, response_payload, sized_sql_call, startup_with_config, tool_is_error,
-    tool_text, write_cfg,
-};
+use common::*;
 
 const TOKEN_A: &str = "test-token-aaaaaaaaaaaaaaaaaaaaaaaa";
 const TOKEN_B: &str = "test-token-bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -27,19 +23,14 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Read the first status line without finishing the upload. This also
 // catches an unwanted 100 Continue before a header-based rejection.
-async fn assert_first_status(
-    url: &str,
-    session: &str,
-    headers_and_body: &str,
-    status: u16,
-) -> Result<()> {
+async fn assert_first_status(url: &str, headers_and_body: &str, status: u16) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let addr = url.strip_prefix("http://").context("loopback HTTP URL")?;
     let mut socket = tokio::net::TcpStream::connect(addr).await?;
     let request = format!(
         "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN_A}\r\n\
-         Mcp-Session-Id: {session}\r\n{headers_and_body}"
+         {headers_and_body}"
     );
     socket.write_all(request.as_bytes()).await?;
     let mut first_line = String::new();
@@ -70,11 +61,10 @@ async fn http_request_limits() -> Result<()> {
     )?;
     let mut server = HttpServer::start(&config).await?;
     let client = reqwest::Client::new();
-    // The initialization handshake has its own independent 64 KiB cap.
+    // The same limit applies to initialization and ordinary calls.
     ensure!(initialize_request().to_string().len() > 128);
-    let session = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    let post =
-        |body: Value| bearer_mcp_post(&client, &server.url, TOKEN_A, Some(&session), &body).send();
+    let post = |body: Value| bearer_mcp_post(&client, &server.url, TOKEN_A, &body).send();
+    ensure!(post(initialize_request()).await?.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE);
     let tools = post(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await?;
     let tools = response_payload(tools, 2).await?;
     let description = tools["result"]["tools"][0]["description"].as_str().unwrap();
@@ -101,7 +91,7 @@ async fn http_request_limits() -> Result<()> {
             "Content-Type: application/json\r\n\
              Accept: application/json, text/event-stream\r\n{framing}"
         );
-        assert_first_status(&server.url, &session, &headers, status).await?;
+        assert_first_status(&server.url, &headers, status).await?;
     }
     let rejected = post(sized_sql_call(3, 129)).await?;
     ensure!(rejected.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE);
@@ -128,8 +118,7 @@ async fn http_overrides_rmcp_body_limit() -> Result<()> {
             0o600,
         )?;
         let mut server = HttpServer::start(&config).await?;
-        let session = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-        let res = bearer_mcp_post(&client, &server.url, TOKEN_A, Some(&session), &call)
+        let res = bearer_mcp_post(&client, &server.url, TOKEN_A, &call)
             .send()
             .await?;
         ensure!(res.status().is_success(), "large call: {}", res.status());
@@ -190,9 +179,9 @@ async fn http_suite() -> Result<()> {
     test_auth_rejections(&client, &server.url)
         .await
         .context("bearer auth rejections")?;
-    test_no_session_post_body_limit(&client, &server.url)
+    test_large_initialize(&client, &server.url)
         .await
-        .context("no-session initialize body limit")?;
+        .context("large initialize")?;
     test_mcp_round_trip(&client, &server.url, TOKEN_A)
         .await
         .context("MCP round-trip with token A")?;
@@ -210,7 +199,7 @@ async fn http_suite() -> Result<()> {
     test_session_timeout(tmp.path()).await
 }
 
-async fn test_no_session_post_body_limit(client: &reqwest::Client, url: &str) -> Result<()> {
+async fn test_large_initialize(client: &reqwest::Client, url: &str) -> Result<()> {
     let oversized = json!({
         "jsonrpc": "2.0",
         "id": 900,
@@ -236,17 +225,15 @@ async fn test_no_session_post_body_limit(client: &reqwest::Client, url: &str) ->
             .send(),
     )
     .await??;
-    ensure!(
-        response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE,
-        "oversized no-session initialize returned {}",
-        response.status()
-    );
+    ensure!(response.status().is_success(), "{}", response.status());
+    let init = response_payload(response, 900).await?;
+    ensure!(init["result"]["serverInfo"]["name"].is_string(), "{init}");
     Ok(())
 }
 
 /// Per-key read-only enforcement and session-to-principal binding, against a
 /// file database both keys share: the read-only key's connection cannot write,
-/// and one key's MCP session cannot be resumed with the other key.
+/// and one key's SQL session cannot be resumed with the other key.
 async fn test_principal_binding(dir: &Path) -> Result<()> {
     let db = dir.join("binding.db");
     let config = write_cfg(
@@ -263,7 +250,7 @@ async fn test_principal_binding(dir: &Path) -> Result<()> {
     let mut server = HttpServer::start(&config).await?;
     let client = reqwest::Client::new();
 
-    let rw = bearer_mcp_initialize(&client, &server.url, TOKEN_B).await?;
+    let rw = bearer_mcp_open(&client, &server.url, TOKEN_B).await?;
     let written = bearer_mcp_sql(
         &client,
         &server.url,
@@ -275,7 +262,7 @@ async fn test_principal_binding(dir: &Path) -> Result<()> {
     .await?;
     ensure!(!tool_is_error(&written), "rw key write failed: {written}");
 
-    let ro = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
+    let ro = bearer_mcp_open(&client, &server.url, TOKEN_A).await?;
     let seen = bearer_mcp_sql(
         &client,
         &server.url,
@@ -303,21 +290,37 @@ async fn test_principal_binding(dir: &Path) -> Result<()> {
         "ro key write was not refused: {denied}"
     );
 
-    // Key B's credential on key A's session: refused before reaching MCP.
-    let hijack = bearer_mcp_post(
-        &client,
-        &server.url,
-        TOKEN_B,
-        Some(&ro),
-        &json!({"jsonrpc":"2.0","id":53,"method":"ping"}),
-    )
-    .send()
-    .await?;
-    ensure!(
-        hijack.status() == reqwest::StatusCode::FORBIDDEN,
-        "cross-principal session reuse: expected 403, got {}",
-        hijack.status()
-    );
+    // A different principal cannot distinguish the ID from an unknown one.
+    for id in [&ro, &rw] {
+        let token = if id == &ro { TOKEN_B } else { TOKEN_A };
+        let hijack = bearer_mcp_sql(
+            &client,
+            &server.url,
+            token,
+            id,
+            53,
+            "INSERT INTO bound VALUES (9)",
+        )
+        .await?;
+        let unknown =
+            bearer_mcp_sql(&client, &server.url, token, "missing", 53, "SELECT 1").await?;
+        ensure!(tool_is_error(&hijack) && hijack == unknown, "{hijack}");
+        for action in ["status", "close"] {
+            let result = bearer_mcp_tool(
+                &client,
+                &server.url,
+                token,
+                54,
+                "sql_session",
+                json!({"action":action,"connection_id":id}),
+            )
+            .await?;
+            ensure!(
+                tool_is_error(&result) && tool_text(&result).contains("no longer open"),
+                "{result}"
+            );
+        }
+    }
     // The rightful owner still works after the rejected attempt.
     let alive = bearer_mcp_sql(&client, &server.url, TOKEN_A, &ro, 54, "SELECT 1").await?;
     ensure!(
@@ -361,81 +364,105 @@ async fn test_auth_rejections(client: &reqwest::Client, url: &str) -> Result<()>
     Ok(())
 }
 
+fn modern_post(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    mut body: Value,
+) -> reqwest::RequestBuilder {
+    let version = "2026-07-28";
+    body["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion":version,
+        "io.modelcontextprotocol/clientInfo":{"name":"test-client","version":"1"},
+        "io.modelcontextprotocol/clientCapabilities":{}
+    });
+    let mut request = bearer_mcp_post(client, url, token, &body)
+        .header("mcp-protocol-version", version)
+        .header("mcp-method", body["method"].as_str().unwrap());
+    if let Some(name) = body["params"]["name"].as_str() {
+        request = request.header("mcp-name", name);
+    }
+    request
+}
+
 async fn test_mcp_round_trip(client: &reqwest::Client, url: &str, token: &str) -> Result<()> {
-    let post = |body: Value, session: Option<String>| {
-        bearer_mcp_post(client, url, token, session.as_deref(), &body).send()
-    };
-
-    let response = timeout(HTTP_TIMEOUT, post(initialize_request(), None)).await??;
-    ensure!(
-        response.status().is_success(),
-        "initialize: {}",
-        response.status()
-    );
-    let session = response
-        .headers()
-        .get("mcp-session-id")
-        .context("missing mcp-session-id header")?
-        .to_str()?
-        .to_string();
-    let init = response_payload(response, 1)
-        .await
-        .context("initialize response")?;
-    ensure!(
-        init["result"]["serverInfo"]["name"].is_string(),
-        "unexpected initialize result: {init}"
-    );
-
-    let response = timeout(
-        HTTP_TIMEOUT,
-        post(
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            Some(session.clone()),
-        ),
-    )
-    .await??;
-    ensure!(
-        response.status() == reqwest::StatusCode::ACCEPTED,
-        "initialized notification: {}",
-        response.status()
-    );
-
-    let response = timeout(
-        HTTP_TIMEOUT,
-        post(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "sql_exec", "arguments": {"sql": "SELECT 6 * 7 AS answer"}},
-            }),
-            Some(session),
-        ),
-    )
-    .await??;
-    ensure!(
-        response.status().is_success(),
-        "tools/call: {}",
-        response.status()
-    );
-    let call = response_payload(response, 2)
-        .await
-        .context("tools/call response")?;
-    let text = call["result"]["content"][0]["text"]
-        .as_str()
-        .context("tool text content")?;
-    let payload: Value = serde_json::from_str(text)?;
-    ensure!(
-        payload["result_sets"][0]["rows"] == json!([[42]]),
-        "unexpected sql result: {payload}"
-    );
+    for version in ["2025-06-18", "2025-11-25", "2026-07-28"] {
+        let modern = version == "2026-07-28";
+        let post = |body: Value| {
+            if modern {
+                modern_post(client, url, token, body)
+            } else {
+                bearer_mcp_post(client, url, token, &body).header("mcp-protocol-version", version)
+            }
+            .send()
+        };
+        if modern {
+            let discover =
+                post(json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}))
+                    .await?;
+            let info = response_payload(discover, 1).await?;
+            ensure!(
+                info["result"]["supportedVersions"]
+                    .as_array()
+                    .is_some_and(|versions| versions.contains(&json!(version))),
+                "{info}"
+            );
+        } else {
+            let mut request = initialize_request();
+            request["params"]["protocolVersion"] = json!(version);
+            let init = response_payload(post(request).await?, 1).await?;
+            ensure!(init["result"]["protocolVersion"] == version, "{init}");
+            let initialized =
+                post(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+            ensure!(initialized.status() == reqwest::StatusCode::ACCEPTED);
+        }
+        let tools = post(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})).await?;
+        assert_tool_schemas(&response_payload(tools, 2).await?, true)?;
+        let call = post(tool_request(
+            3,
+            "sql_exec",
+            json!({"sql":"SELECT 6 * 7 AS answer"}),
+        ))
+        .await?;
+        let result = tool_payload(&response_payload(call, 3).await?)?;
+        ensure!(first_rows(&result)[0][0] == 42, "{result}");
+        // The same connection works across protocol generations.
+        let opened = post(tool_request(4, "sql_session", json!({"action":"open"}))).await?;
+        let opened = tool_payload(&response_payload(opened, 4).await?)?;
+        let handle = opened["connection_id"].as_str().context("connection_id")?;
+        tool_payload(
+            &bearer_mcp_sql(
+                client,
+                url,
+                token,
+                handle,
+                5,
+                "CREATE TEMP TABLE t AS SELECT 7",
+            )
+            .await?,
+        )?;
+        let call = post(tool_request(
+            6,
+            "sql_exec",
+            json!({"sql":"SELECT * FROM t","connection_id":handle}),
+        ))
+        .await?;
+        ensure!(first_rows(&tool_payload(&response_payload(call, 6).await?)?)[0][0] == 7);
+        let closed = post(tool_request(
+            7,
+            "sql_session",
+            json!({"action":"close","connection_id":handle}),
+        ))
+        .await?;
+        ensure!(tool_payload(&response_payload(closed, 7).await?)? == json!({"closed":true}));
+    }
     Ok(())
 }
 
 async fn test_session_isolation(client: &reqwest::Client, url: &str) -> Result<()> {
-    let a = bearer_mcp_initialize(client, url, TOKEN_A).await?;
-    test_mcp_post_headers(url, &a).await?;
-    let b = bearer_mcp_initialize(client, url, TOKEN_A).await?;
+    let a = bearer_mcp_open(client, url, TOKEN_A).await?;
+    test_mcp_post_headers(url).await?;
+    let b = bearer_mcp_open(client, url, TOKEN_A).await?;
     bearer_mcp_sql(
         client,
         url,
@@ -445,6 +472,20 @@ async fn test_session_isolation(client: &reqwest::Client, url: &str) -> Result<(
         "CREATE TEMP TABLE private_t(i); INSERT INTO private_t VALUES(7)",
     )
     .await?;
+    for args in invalid_session_args(&a) {
+        let result = bearer_mcp_tool(client, url, TOKEN_A, 11, "sql_session", args).await?;
+        ensure!(tool_is_error(&result), "{result}");
+    }
+    for args in [
+        json!({"sql":"SELECT * FROM private_t"}),
+        json!({"sql":"SELECT * FROM private_t","connection_id":null}),
+    ] {
+        let result = bearer_mcp_tool(client, url, TOKEN_A, 11, "sql_exec", args).await?;
+        ensure!(
+            tool_is_error(&result) && tool_text(&result).contains("no such table"),
+            "{result}"
+        );
+    }
     let seen = bearer_mcp_sql(client, url, TOKEN_A, &a, 11, "SELECT i FROM private_t").await?;
     ensure!(
         tool_text(&seen).contains("[[7]]"),
@@ -458,7 +499,7 @@ async fn test_session_isolation(client: &reqwest::Client, url: &str) -> Result<(
     Ok(())
 }
 
-async fn test_mcp_post_headers(url: &str, session: &str) -> Result<()> {
+async fn test_mcp_post_headers(url: &str) -> Result<()> {
     for (accept, content_type, status) in [
         ("application/json", "application/json", 406),
         ("application/json, text/event-stream", "text/plain", 415),
@@ -467,80 +508,138 @@ async fn test_mcp_post_headers(url: &str, session: &str) -> Result<()> {
             "Content-Type: {content_type}\r\n\
              Accept: {accept}\r\nExpect: 100-continue\r\nContent-Length: 1000000\r\n\r\n"
         );
-        assert_first_status(url, session, &headers, status).await?;
+        assert_first_status(url, &headers, status).await?;
     }
     Ok(())
 }
 
-async fn test_lru_and_capacity(dir: &Path) -> Result<()> {
+async fn sqlite_http(dir: &Path, settings: &str) -> Result<HttpServer> {
     let config = write_cfg(
         dir,
-        "http-lru.toml",
+        "http-sessions.toml",
         &format!(
-            "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\n\
-             [http]\nlisten = \"127.0.0.1:0\"\n\
-             max_sessions = 2\neviction_grace = 1\n\
-             [http.api_key.a]\nkey = \"{TOKEN_A}\"\n"
+            "[database]\ndriver = 'sqlite'\n{settings}\n\
+             [http]\nlisten = '127.0.0.1:0'\n\
+             [http.api_key.a]\nkey = '{TOKEN_A}'\n"
         ),
         0o600,
     )?;
-    let mut server = HttpServer::start(&config).await?;
-    let client = reqwest::Client::new();
-    let a = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    let b = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    let c = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    bearer_mcp_sql(&client, &server.url, TOKEN_A, &a, 20, "SELECT 1").await?;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    bearer_mcp_sql(&client, &server.url, TOKEN_A, &b, 21, "SELECT 2").await?;
-    bearer_mcp_sql(&client, &server.url, TOKEN_A, &c, 22, "SELECT 3").await?;
-    let lost = bearer_mcp_sql(&client, &server.url, TOKEN_A, &a, 23, "SELECT 4").await?;
-    ensure!(
-        tool_text(&lost).contains("evicted") && tool_text(&lost).contains("not executed"),
-        "victim did not receive state-loss error: {lost}"
-    );
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let fresh = bearer_mcp_sql(&client, &server.url, TOKEN_A, &a, 24, "SELECT 4").await?;
-    ensure!(
-        tool_text(&fresh).contains("[[4]]"),
-        "victim did not reconnect: {fresh}"
-    );
-    server.stop().await?;
+    HttpServer::start(&config).await
+}
 
-    let config = write_cfg(
-        dir,
-        "http-capacity.toml",
-        &format!(
-            "[database]\ndriver = \"sqlite\"\npath = \":memory:\"\n\
-             [http]\nlisten = \"127.0.0.1:0\"\n\
-             max_sessions = 1\neviction_grace = 3600\n\
-             [http.api_key.a]\nkey = \"{TOKEN_A}\"\n"
-        ),
-        0o600,
-    )?;
-    let mut server = HttpServer::start(&config).await?;
-    let a = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    let b = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    bearer_mcp_sql(&client, &server.url, TOKEN_A, &a, 30, "SELECT 1").await?;
-    let full = bearer_mcp_sql(&client, &server.url, TOKEN_A, &b, 31, "SELECT 2").await?;
-    ensure!(
-        tool_text(&full).contains("connection slots are in use")
-            && tool_text(&full).contains("not executed"),
-        "unexpected capacity response: {full}"
-    );
-    let deleted = client
-        .delete(&server.url)
-        .header("authorization", format!("Bearer {TOKEN_A}"))
-        .header("mcp-session-id", &a)
-        .header("mcp-protocol-version", "2025-06-18")
+#[tokio::test]
+async fn http_persistence_disabled() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let mut server = sqlite_http(
+        tmp.path(),
+        "path = ':memory:'\nallow_persistent_connections = false",
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let list = bearer_mcp_post(&client, &server.url, TOKEN_A, &request)
         .send()
         .await?;
-    ensure!(deleted.status() == reqwest::StatusCode::ACCEPTED);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let admitted = bearer_mcp_sql(&client, &server.url, TOKEN_A, &b, 32, "SELECT 2").await?;
+    assert_tool_schemas(&response_payload(list, 1).await?, false)?;
+    for id in [json!(null), json!("new")] {
+        let result = bearer_mcp_tool(
+            &client,
+            &server.url,
+            TOKEN_A,
+            2,
+            "sql_exec",
+            json!({"sql":"SELECT 1","connection_id":id}),
+        )
+        .await?;
+        ensure!(tool_is_error(&result), "{result}");
+    }
+    let open = bearer_mcp_tool(
+        &client,
+        &server.url,
+        TOKEN_A,
+        3,
+        "sql_session",
+        json!({"action":"open"}),
+    )
+    .await?;
     ensure!(
-        tool_text(&admitted).contains("[[2]]"),
-        "DELETE did not release the connection slot: {admitted}"
+        open.get("error").is_some() || tool_is_error(&open),
+        "{open}"
     );
+    let result = bearer_mcp_tool(
+        &client,
+        &server.url,
+        TOKEN_A,
+        4,
+        "sql_exec",
+        json!({"sql":"SELECT 1"}),
+    )
+    .await?;
+    tool_payload(&result)?;
+    server.stop().await
+}
+
+async fn test_lru_and_capacity(dir: &Path) -> Result<()> {
+    let mut server = sqlite_http(
+        dir,
+        "path = ':memory:'\nmax_sessions = 2\neviction_grace = 1",
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let a = bearer_mcp_open(&client, &server.url, TOKEN_A).await?;
+    let b = bearer_mcp_open(&client, &server.url, TOKEN_A).await?;
+    tool_payload(&bearer_mcp_sql(&client, &server.url, TOKEN_A, &a, 20, "SELECT 1").await?)?;
+    // Even at capacity, the handshake and discovery don't need a slot.
+    bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
+    let list = bearer_mcp_post(
+        &client,
+        &server.url,
+        TOKEN_A,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .send()
+    .await?;
+    assert_tool_schemas(&response_payload(list, 1).await?, true)?;
+    for (name, args) in [
+        ("sql_session", json!({"action":"open"})),
+        ("sql_exec", json!({"sql":"SELECT 2"})),
+    ] {
+        let full = bearer_mcp_tool(&client, &server.url, TOKEN_A, 21, name, args).await?;
+        ensure!(
+            tool_is_error(&full) && tool_text(&full).contains("connection slots are in use"),
+            "{full}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tool_payload(&bearer_mcp_sql(&client, &server.url, TOKEN_A, &b, 22, "SELECT 2").await?)?;
+    let c = bearer_mcp_open(&client, &server.url, TOKEN_A).await?;
+    for id in 23..26 {
+        let lost = bearer_mcp_sql(&client, &server.url, TOKEN_A, &a, id, "SELECT 4").await?;
+        ensure!(
+            tool_is_error(&lost) && tool_text(&lost).contains("not executed"),
+            "{lost}"
+        );
+    }
+    let closed = bearer_mcp_tool(
+        &client,
+        &server.url,
+        TOKEN_A,
+        26,
+        "sql_session",
+        json!({"action":"close","connection_id":c}),
+    )
+    .await?;
+    ensure!(tool_payload(&closed)? == json!({"closed":true}), "{closed}");
+    let fresh = bearer_mcp_tool(
+        &client,
+        &server.url,
+        TOKEN_A,
+        27,
+        "sql_exec",
+        json!({"sql":"SELECT 4"}),
+    )
+    .await?;
+    ensure!(first_rows(&tool_payload(&fresh)?)[0][0] == 4, "{fresh}");
     server.stop().await
 }
 
@@ -548,108 +647,216 @@ async fn test_session_timeout(dir: &Path) -> Result<()> {
     let path = dir.join("timeout.db");
     let db = rusqlite::Connection::open(&path)?;
     db.execute_batch("CREATE TABLE writes(i)")?;
-    let config = write_cfg(
+    let mut server = sqlite_http(
         dir,
-        "http-timeout.toml",
-        &format!(
-            "[database]\ndriver = \"sqlite\"\npath = {path:?}\n\
-             [http]\nlisten = \"127.0.0.1:0\"\n\
-             session_idle_timeout = 1\nmax_sessions = 1\n\
-             [http.api_key.a]\nkey = \"{TOKEN_A}\"\n"
-        ),
-        0o600,
-    )?;
-    let mut server = HttpServer::start(&config).await?;
+        &format!("path = {path:?}\nsession_idle_timeout = 1\nmax_sessions = 1"),
+    )
+    .await?;
     let client = reqwest::Client::new();
-    let unknown = bearer_mcp_post(
+    let handle = bearer_mcp_open(&client, &server.url, TOKEN_A).await?;
+    tool_payload(
+        &bearer_mcp_sql(
+            &client,
+            &server.url,
+            TOKEN_A,
+            &handle,
+            1,
+            "BEGIN IMMEDIATE; INSERT INTO writes VALUES (1)",
+        )
+        .await?,
+    )?;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let probe = bearer_mcp_tool(
         &client,
         &server.url,
         TOKEN_A,
-        Some("definitely-not-a-session"),
-        &json!({"jsonrpc":"2.0","id":39,"method":"ping"}),
+        2,
+        "sql_session",
+        json!({"action":"status","connection_id":handle}),
     )
-    .send()
     .await?;
+    ensure!(tool_payload(&probe)? == json!({"status":"idle"}), "{probe}");
+    // No further request triggers the release of this write lock.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    db.busy_timeout(Duration::ZERO)?;
+    db.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
     ensure!(
-        unknown.status() == reqwest::StatusCode::NOT_FOUND,
-        "unknown session id should let clients reinitialize, got {}",
-        unknown.status()
+        db.query_row("SELECT count(*) FROM writes", [], |row| row
+            .get::<_, i64>(0))?
+            == 0
     );
+    for id in 3..5 {
+        let lost = bearer_mcp_sql(&client, &server.url, TOKEN_A, &handle, id, "COMMIT").await?;
+        ensure!(
+            tool_is_error(&lost) && tool_text(&lost).contains("not executed"),
+            "{lost}"
+        );
+    }
+    server.stop().await
+}
 
-    let session = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let ping = bearer_mcp_post(
-        &client,
-        &server.url,
-        TOKEN_A,
-        Some(&session),
-        &json!({"jsonrpc":"2.0","id":40,"method":"ping"}),
-    )
-    .send()
-    .await?;
-    ensure!(ping.status().is_success());
-    response_payload(ping, 40).await?;
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let alive = bearer_mcp_sql(&client, &server.url, TOKEN_A, &session, 41, "SELECT 1").await?;
-    ensure!(tool_text(&alive).contains("[[1]]"));
-    // Hold the first statement until the MCP session times out and its
-    // response stream closes. Only that in-flight write may finish.
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let batch = bearer_mcp_post(
-        &client,
-        &server.url,
-        TOKEN_A,
-        Some(&session),
-        &json!({
-            "jsonrpc":"2.0", "id":42, "method":"tools/call",
-            "params":{"name":"sql_exec","arguments":{"sql":
-                "INSERT INTO writes VALUES (1); INSERT INTO writes VALUES (2)"}}
-        }),
-    )
-    .send()
-    .await?;
-    ensure!(batch.status().is_success());
-    timeout(Duration::from_secs(4), batch.bytes()).await??;
-    // The client must be able to reinitialize now, while the old worker's
-    // in-flight statement still holds the only connection.
-    let ping = bearer_mcp_post(
-        &client,
-        &server.url,
-        TOKEN_A,
-        Some(&session),
-        &json!({"jsonrpc":"2.0","id":43,"method":"ping"}),
-    )
-    .send()
-    .await?;
-    ensure!(
-        ping.status() == reqwest::StatusCode::NOT_FOUND,
-        "ping during idle session cleanup: {}",
-        ping.status()
-    );
-    let next = bearer_mcp_initialize(&client, &server.url, TOKEN_A).await?;
-    db.execute_batch("ROLLBACK")?;
-    // Wait for that slot, so the batch has finished when we inspect its writes.
-    timeout(HTTP_TIMEOUT, async {
+async fn wait_for_status(
+    client: &reqwest::Client,
+    url: &str,
+    handle: &str,
+    expected: &str,
+) -> Result<()> {
+    timeout(Duration::from_secs(2), async {
         loop {
-            let result = bearer_mcp_sql(
-                &client,
-                &server.url,
+            let probe = bearer_mcp_tool(
+                client,
+                url,
                 TOKEN_A,
-                &next,
-                44,
-                "SELECT count(*) FROM writes WHERE i = 2",
+                99,
+                "sql_session",
+                json!({"action":"status","connection_id":handle}),
             )
             .await?;
-            if !tool_text(&result).contains("database session unavailable") {
-                ensure!(
-                    tool_text(&result).contains("[[0]]"),
-                    "writes after idle timeout: {result}"
-                );
-                return Ok::<_, anyhow::Error>(());
+            if tool_text(&probe).contains(expected) {
+                return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await??;
+    .await?
+}
+
+#[tokio::test]
+async fn http_close_drains_sqlite_and_skips_queued_sql() -> Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("closing.db");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE writes(i); BEGIN IMMEDIATE")?;
+    let mut server = sqlite_http(
+        dir.path(),
+        &format!("path = {path:?}\nsession_idle_timeout = 1\nmax_sessions = 1"),
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let url = &server.url;
+    let handle = bearer_mcp_open(&client, url, TOKEN_A).await?;
+    let insert = |id, sql| {
+        bearer_mcp_post(
+            &client,
+            url,
+            TOKEN_A,
+            &tool_request(id, "sql_exec", json!({"sql":sql,"connection_id":handle})),
+        )
+        .send()
+    };
+    let batch = insert(
+        1,
+        "INSERT INTO writes VALUES (1); INSERT INTO writes VALUES (2)",
+    )
+    .await?;
+    wait_for_status(&client, url, &handle, "busy").await?;
+    // A query longer than the idle timeout must finish its entire batch.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let queued = insert(2, "INSERT INTO writes VALUES (3)").await?;
+    let closing = bearer_mcp_post(
+        &client,
+        url,
+        TOKEN_A,
+        &tool_request(
+            3,
+            "sql_session",
+            json!({"action":"close","connection_id":handle}),
+        ),
+    )
+    .send()
+    .await?;
+    wait_for_status(&client, url, &handle, "no longer open").await?;
+    let rejected = response_payload(queued, 2).await?;
+    ensure!(
+        tool_is_error(&rejected) && tool_text(&rejected).contains("not executed"),
+        "{rejected}"
+    );
+    let mut close = std::pin::pin!(response_payload(closing, 3));
+    ensure!(
+        timeout(Duration::from_millis(50), &mut close)
+            .await
+            .is_err()
+    );
+    let full = bearer_mcp_tool(
+        &client,
+        url,
+        TOKEN_A,
+        4,
+        "sql_session",
+        json!({"action":"open"}),
+    )
+    .await?;
+    ensure!(tool_text(&full).contains("slots are in use"), "{full}");
+    db.execute_batch("COMMIT")?;
+    let done = tool_payload(&response_payload(batch, 1).await?)?;
+    ensure!(
+        done["result_sets"]
+            .as_array()
+            .is_some_and(|sets| sets.len() == 2),
+        "{done}"
+    );
+    ensure!(tool_payload(&close.await?)? == json!({"closed":true}));
+    let next = bearer_mcp_open(&client, url, TOKEN_A).await?;
+    let result = bearer_mcp_sql(
+        &client,
+        url,
+        TOKEN_A,
+        &next,
+        5,
+        "SELECT i FROM writes ORDER BY i",
+    )
+    .await?;
+    ensure!(
+        tool_payload(&result)?["result_sets"][0]["rows"] == json!([[1], [2]]),
+        "{result}"
+    );
+    server.stop().await
+}
+
+#[tokio::test]
+async fn modern_http_disconnect_retires_interrupted_connection_after_worker_finishes() -> Result<()>
+{
+    let dir = TempDir::new()?;
+    let path = dir.path().join("disconnect.db");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE writes(i); BEGIN IMMEDIATE")?;
+    let mut server = sqlite_http(dir.path(), &format!("path = {path:?}\nmax_sessions = 1")).await?;
+    let client = reqwest::Client::new();
+    let url = &server.url;
+    let handle = bearer_mcp_open(&client, url, TOKEN_A).await?;
+    let request = tool_request(
+        1,
+        "sql_exec",
+        json!({
+            "sql":"INSERT INTO writes VALUES (1); INSERT INTO writes VALUES (2)",
+            "connection_id":handle
+        }),
+    );
+    // The 2026 binding waits for the first message before sending the
+    // HTTP status. Disconnect while the first statement is blocked.
+    let pending = tokio::spawn(modern_post(&client, url, TOKEN_A, request).send());
+    wait_for_status(&client, url, &handle, "busy").await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pending.abort();
+    ensure!(pending.await.is_err_and(|error| error.is_cancelled()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let full = bearer_mcp_tool(
+        &client,
+        url,
+        TOKEN_A,
+        2,
+        "sql_session",
+        json!({"action":"open"}),
+    )
+    .await?;
+    ensure!(tool_text(&full).contains("slots are in use"), "{full}");
+    db.execute_batch("COMMIT")?;
+    wait_for_status(&client, url, &handle, "no longer open").await?;
+    let next = open_after_cleanup(&client, url, TOKEN_A).await?;
+    let result = bearer_mcp_sql(&client, url, TOKEN_A, &next, 3, "SELECT i FROM writes").await?;
+    ensure!(
+        tool_payload(&result)?["result_sets"][0]["rows"] == json!([[1]]),
+        "{result}"
+    );
     server.stop().await
 }

@@ -84,15 +84,15 @@ async fn postgres_live_suite() -> Result<()> {
     test_read_only_matrix(&cfg)
         .await
         .context("test 10: read-only assertion matrix")?;
-    test_api_key_reconnect(tmp.path(), port)
+    test_api_key_connection_loss(tmp.path(), port)
         .await
-        .context("API key reconnect")?;
+        .context("API key connection loss")?;
     test_oauth_flow(tmp.path(), port, &certs.ca)
         .await
         .context("test 10b: OAuth flow against the live database")?;
-    test_kill_reconnect(&cfg)
+    test_killed_connection(&cfg)
         .await
-        .context("test 11: terminated backend reconnect")?;
+        .context("test 11: terminated backend")?;
     test_authentication(tmp.path(), port, &certs.ca).await?;
     test_tls(&cfg)
         .await
@@ -584,8 +584,12 @@ async fn test_returning(cfg: &Configs) -> Result<()> {
 
 async fn test_midbatch_error_rolls_back(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
+    let handle = mcp.open().await?;
     let response = mcp
-        .call("INSERT INTO rollback_t VALUES (1); SELECT * FROM missing_t")
+        .exec(
+            &handle,
+            "INSERT INTO rollback_t VALUES (1); SELECT * FROM missing_t",
+        )
         .await?;
     ensure!(
         !tool_is_error(&response),
@@ -609,14 +613,14 @@ async fn test_midbatch_error_rolls_back(cfg: &Configs) -> Result<()> {
     );
 
     // The rollback is real: the INSERT's effect is gone,
-    let count = tool_payload(&mcp.call("SELECT count(*) FROM rollback_t").await?)?;
+    let count = tool_payload(&mcp.exec(&handle, "SELECT count(*) FROM rollback_t").await?)?;
     ensure_eq_json(
         &count["result_sets"][0]["rows"],
         &json!([["0"]]),
         "rolled back",
     )?;
     // and the connection is clean (the poison analog).
-    let clean = tool_payload(&mcp.call("SELECT 6 * 7 AS answer").await?)?;
+    let clean = tool_payload(&mcp.exec(&handle, "SELECT 6 * 7 AS answer").await?)?;
     ensure_eq_json(
         &clean["result_sets"][0]["rows"],
         &json!([["42"]]),
@@ -633,20 +637,24 @@ async fn test_midbatch_error_rolls_back(cfg: &Configs) -> Result<()> {
 /// to recover.
 async fn test_explicit_transaction_abort_is_reported(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
+    let handle = mcp.open().await?;
 
     // Shape 1: BEGIN inside the failing batch. The in-band error carries
     // the aborted-transaction guidance.
     let response = mcp
-        .call("BEGIN; INSERT INTO rollback_t VALUES (1); SELECT * FROM missing_t")
+        .exec(
+            &handle,
+            "BEGIN; INSERT INTO rollback_t VALUES (1); SELECT * FROM missing_t",
+        )
         .await?;
     ensure!(!tool_is_error(&response), "{}", tool_text(&response));
     let payload = tool_payload(&response)?;
     let error = payload["error"].as_str().context("in-band error")?;
-    ensure!(error.contains("must run ROLLBACK"), "{error}");
+    ensure!(error.contains("use ROLLBACK"), "{error}");
 
     // The session is now aborted: ordinary statements fail, and the error
     // names the way out,
-    let response = mcp.call("SELECT 1").await?;
+    let response = mcp.exec(&handle, "SELECT 1").await?;
     ensure!(
         tool_is_error(&response),
         "expected aborted-transaction error"
@@ -657,15 +665,15 @@ async fn test_explicit_transaction_abort_is_reported(cfg: &Configs) -> Result<()
 
     // and taking it recovers the session (shape 2: ROLLBACK from a later
     // call, proving the abort spanned calls).
-    tool_payload(&mcp.call("ROLLBACK").await?)?;
-    let clean = tool_payload(&mcp.call("SELECT 6 * 7 AS answer").await?)?;
+    tool_payload(&mcp.exec(&handle, "ROLLBACK").await?)?;
+    let clean = tool_payload(&mcp.exec(&handle, "SELECT 6 * 7 AS answer").await?)?;
     ensure_eq_json(
         &clean["result_sets"][0]["rows"],
         &json!([["42"]]),
         "clean after ROLLBACK",
     )?;
     // And the INSERT from the aborted transaction never committed.
-    let count = tool_payload(&mcp.call("SELECT count(*) FROM rollback_t").await?)?;
+    let count = tool_payload(&mcp.exec(&handle, "SELECT count(*) FROM rollback_t").await?)?;
     ensure_eq_json(
         &count["result_sets"][0]["rows"],
         &json!([["0"]]),
@@ -682,15 +690,16 @@ async fn test_explicit_transaction_abort_is_reported(cfg: &Configs) -> Result<()
 async fn test_copy_fails_one_call_and_recovers(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
     for sql in ["COPY ten_rows FROM STDIN", "COPY ten_rows TO STDOUT"] {
-        let response = mcp.call(sql).await?;
+        let handle = mcp.open().await?;
+        let response = mcp.exec(&handle, sql).await?;
         ensure!(tool_is_error(&response), "{sql}: expected a tool error");
         let text = tool_text(&response);
         ensure!(
             text.contains("COPY FROM STDIN / TO STDOUT is not supported"),
             "{sql}: error must explain the COPY limitation: {text}"
         );
-        // The very next call works: the dead client was discarded in the
-        // failing call, not left to burn a second one.
+        ensure!(tool_is_error(&mcp.exec(&handle, "SELECT 1").await?));
+        // An independent call still works.
         let payload = tool_payload(&mcp.call("SELECT 6 * 7 AS answer").await?)?;
         ensure_eq_json(
             &payload["result_sets"][0]["rows"],
@@ -704,17 +713,20 @@ async fn test_copy_fails_one_call_and_recovers(cfg: &Configs) -> Result<()> {
 
 async fn test_first_statement_error(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
+    let handle = mcp.open().await?;
 
-    let response = mcp.call("SELECT * FROM missing_t").await?;
+    let response = mcp.exec(&handle, "SELECT * FROM missing_t").await?;
     ensure!(tool_is_error(&response), "expected tool error");
     ensure!(tool_text(&response).contains("missing_t"));
 
     // First statement of a batch failing also fails the whole call: nothing
     // ran, nothing to report in-band.
-    let response = mcp.call("SELECT * FROM missing_t; SELECT 1").await?;
+    let response = mcp
+        .exec(&handle, "SELECT * FROM missing_t; SELECT 1")
+        .await?;
     ensure!(tool_is_error(&response), "expected tool error for batch");
 
-    let clean = tool_payload(&mcp.call("SELECT 1 AS one").await?)?;
+    let clean = tool_payload(&mcp.exec(&handle, "SELECT 1 AS one").await?)?;
     ensure_eq_json(
         &clean["result_sets"][0]["rows"],
         &json!([["1"]]),
@@ -727,9 +739,13 @@ async fn test_first_statement_error(cfg: &Configs) -> Result<()> {
 async fn test_caps(cfg: &Configs) -> Result<()> {
     // max_rows: 5 of 10, truncated, later statements still run.
     let mut mcp = McpSession::start(&cfg.max_rows).await?;
+    let handle = mcp.open().await?;
     let payload = tool_payload(
-        &mcp.call("SELECT i FROM ten_rows ORDER BY i; SELECT count(*) FROM ten_rows")
-            .await?,
+        &mcp.exec(
+            &handle,
+            "SELECT i FROM ten_rows ORDER BY i; SELECT count(*) FROM ten_rows",
+        )
+        .await?,
     )?;
     let first = &payload["result_sets"][0];
     ensure!(
@@ -742,7 +758,7 @@ async fn test_caps(cfg: &Configs) -> Result<()> {
         &json!([["10"]]),
         "statement after the truncated one still ran",
     )?;
-    let clean = tool_payload(&mcp.call("SELECT 1 AS one").await?)?;
+    let clean = tool_payload(&mcp.exec(&handle, "SELECT 1 AS one").await?)?;
     ensure_eq_json(
         &clean["result_sets"][0]["rows"],
         &json!([["1"]]),
@@ -753,7 +769,11 @@ async fn test_caps(cfg: &Configs) -> Result<()> {
     // max_cell_bytes (default 16 KiB in the root config): one huge value is
     // cut with the in-band marker.
     let mut mcp = McpSession::start(&cfg.root).await?;
-    let payload = tool_payload(&mcp.call("SELECT repeat('a', 100000) AS big").await?)?;
+    let handle = mcp.open().await?;
+    let payload = tool_payload(
+        &mcp.exec(&handle, "SELECT repeat('a', 100000) AS big")
+            .await?,
+    )?;
     let value = payload["result_sets"][0]["rows"][0][0]
         .as_str()
         .context("cell value")?;
@@ -771,9 +791,13 @@ async fn test_caps(cfg: &Configs) -> Result<()> {
 
     // max_response_bytes: the global budget truncates the set.
     let mut mcp = McpSession::start(&cfg.max_response).await?;
+    let handle = mcp.open().await?;
     let payload = tool_payload(
-        &mcp.call("SELECT i, repeat('x', 500) FROM ten_rows ORDER BY i")
-            .await?,
+        &mcp.exec(
+            &handle,
+            "SELECT i, repeat('x', 500) FROM ten_rows ORDER BY i",
+        )
+        .await?,
     )?;
     let set = &payload["result_sets"][0];
     let rows = set["rows"].as_array().context("rows")?;
@@ -783,7 +807,7 @@ async fn test_caps(cfg: &Configs) -> Result<()> {
         rows.len()
     );
     ensure_eq_json(&set["truncated"], &json!(true), "truncated flag")?;
-    let clean = tool_payload(&mcp.call("SELECT 1 AS one").await?)?;
+    let clean = tool_payload(&mcp.exec(&handle, "SELECT 1 AS one").await?)?;
     ensure_eq_json(
         &clean["result_sets"][0]["rows"],
         &json!([["1"]]),
@@ -795,29 +819,50 @@ async fn test_caps(cfg: &Configs) -> Result<()> {
 
 async fn test_session_state(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
+    let handle = mcp.open().await?;
     // One persistent session: temp tables and SET survive across calls.
     // (TEMP was revoked from PUBLIC, but root is the superuser.)
-    tool_payload(&mcp.call("CREATE TEMP TABLE session_t (i int)").await?)?;
-    tool_payload(&mcp.call("INSERT INTO session_t VALUES (7)").await?)?;
-    let payload = tool_payload(&mcp.call("SELECT i FROM session_t").await?)?;
+    tool_payload(
+        &mcp.exec(&handle, "CREATE TEMP TABLE session_t (i int)")
+            .await?,
+    )?;
+    tool_payload(
+        &mcp.exec(&handle, "INSERT INTO session_t VALUES (7)")
+            .await?,
+    )?;
+    let payload = tool_payload(&mcp.exec(&handle, "SELECT i FROM session_t").await?)?;
     ensure_eq_json(
         &payload["result_sets"][0]["rows"],
         &json!([["7"]]),
         "temp table",
     )?;
 
-    tool_payload(&mcp.call("SET application_name = 'sqlmcp_test'").await?)?;
-    let payload = tool_payload(&mcp.call("SHOW application_name").await?)?;
+    tool_payload(
+        &mcp.exec(&handle, "SET application_name = 'sqlmcp_test'")
+            .await?,
+    )?;
+    let payload = tool_payload(&mcp.exec(&handle, "SHOW application_name").await?)?;
     ensure_eq_json(
         &payload["result_sets"][0]["rows"],
         &json!([["sqlmcp_test"]]),
         "SET persists",
     )?;
+    ensure!(tool_is_error(&mcp.call("SELECT * FROM session_t").await?));
+    let fresh = tool_payload(&mcp.call("SHOW application_name").await?)?;
+    ensure!(first_rows(&fresh)[0][0] != "sqlmcp_test");
+    tool_payload(&mcp.call("BEGIN; INSERT INTO rollback_t VALUES (1)").await?)?;
+    tool_payload(
+        &mcp.exec(&handle, "BEGIN; INSERT INTO rollback_t VALUES (2)")
+            .await?,
+    )?;
+    mcp.close_connection(&handle).await?;
+    let count = tool_payload(&mcp.call("SELECT count(*) FROM rollback_t").await?)?;
+    ensure!(first_rows(&count)[0][0] == "0", "{count}");
     mcp.close().await?;
     Ok(())
 }
 
-async fn test_api_key_reconnect(dir: &Path, port: u16) -> Result<()> {
+async fn test_api_key_connection_loss(dir: &Path, port: u16) -> Result<()> {
     let key = "test-postgres-api-key-01234567890123456789";
     let config = write_cfg(
         dir,
@@ -831,7 +876,7 @@ async fn test_api_key_reconnect(dir: &Path, port: u16) -> Result<()> {
     )?;
     let mut server = HttpServer::start(&config).await?;
     let client = no_redirect_client();
-    let session = bearer_mcp_initialize(&client, &server.url, key).await?;
+    let mut session = bearer_mcp_open(&client, &server.url, key).await?;
     for id in 2..=4 {
         let sql = if id == 3 {
             "COPY ten_rows FROM STDIN"
@@ -844,6 +889,9 @@ async fn test_api_key_reconnect(dir: &Path, port: u16) -> Result<()> {
                 tool_is_error(&result) && tool_text(&result).contains("discarded"),
                 "{result}"
             );
+            let stale = bearer_mcp_sql(&client, &server.url, key, &session, 5, "SELECT 1").await?;
+            ensure!(tool_is_error(&stale), "{stale}");
+            session = bearer_mcp_open(&client, &server.url, key).await?;
         } else {
             ensure!(tool_text(&result).contains("[[\"writer\"]]"), "{result}");
         }
@@ -871,7 +919,7 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
             "[database]\ndriver = \"postgres\"\nhost = \"127.0.0.1\"\nport = {port}\n\
              tls = true\ntls_ca = {ca:?}\n\
              database = \"{DATABASE}\"\n\
-             [http]\nlisten = \"127.0.0.1:0\"\nmax_sessions = 1\n\
+             max_sessions = 1\n[http]\nlisten = \"127.0.0.1:0\"\n\
              [http.oauth]\nissuer = \"http://127.0.0.1:1\"\n\
              insecure_http_loopback = true\n\
              store = {store:?}\n\
@@ -937,7 +985,7 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
         )
     };
     ensure!(corrupt()? == 1);
-    let writer_session = bearer_mcp_initialize(&client, &url, &original_access).await?;
+    bearer_mcp_initialize(&client, &url, &original_access).await?;
     let tokens = client
         .post(format!("{url}/token"))
         .form(&[
@@ -954,13 +1002,13 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
         .as_str()
         .context("rotated token")?
         .to_owned();
-    let refused = bearer_mcp_sql(
+    let refused = bearer_mcp_tool(
         &client,
         &url,
         &writer_access,
-        &writer_session,
         9,
-        "SELECT 1",
+        "sql_session",
+        json!({"action":"open"}),
     )
     .await?;
     ensure!(
@@ -968,6 +1016,7 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
         "{refused}"
     );
     ensure!(restore()? == 1);
+    let writer_session = bearer_mcp_open(&client, &url, &writer_access).await?;
     let who = bearer_mcp_sql(
         &client,
         &url,
@@ -996,7 +1045,7 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
     ensure!(!tool_is_error(&written), "writer insert failed: {written}");
 
     // Losing the writer connection must release the only physical slot
-    // even though the logical MCP session is still open. Both sign-ins
+    // immediately. Both sign-ins
     // below require that slot for password and grant checks.
     let lost = bearer_mcp_sql(
         &client,
@@ -1027,13 +1076,13 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
         sleep(Duration::from_millis(25)).await;
     }
 
-    let refused = bearer_mcp_sql(
+    let refused = bearer_mcp_tool(
         &client,
         &url,
         &writer_access,
-        &writer_session,
         13,
-        "SELECT 1",
+        "sql_session",
+        json!({"action":"open"}),
     )
     .await?;
     ensure!(
@@ -1045,13 +1094,13 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
     // A policy change can put the next connection onto a trust rule.
     // An existing grant must still require password authentication.
     admin.batch_execute("GRANT oauth_trust TO writer").await?;
-    let refused = bearer_mcp_sql(
+    let refused = bearer_mcp_tool(
         &client,
         &url,
         &writer_access,
-        &writer_session,
         14,
-        "SELECT current_user",
+        "sql_session",
+        json!({"action":"open"}),
     )
     .await?;
     admin
@@ -1086,7 +1135,7 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
     // Read-only checked with the SELECT-only account: passes the assertion,
     // and the database itself still refuses writes from that session.
     let (ro_access, _) = obtain_tokens(&client, &url, &client_id, "ro", "ropw", true).await?;
-    let ro_session = bearer_mcp_initialize(&client, &url, &ro_access).await?;
+    bearer_mcp_initialize(&client, &url, &ro_access).await?;
     // On a fresh connection, the login can acquire a grant by assuming a
     // role that itself inherits it. Neither single mode reaches the grant.
     admin
@@ -1096,12 +1145,21 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
          GRANT intermediate TO ro WITH SET TRUE, INHERIT FALSE",
         )
         .await?;
-    let changed = bearer_mcp_sql(&client, &url, &ro_access, &ro_session, 19, "SELECT 1").await?;
+    let changed = bearer_mcp_tool(
+        &client,
+        &url,
+        &ro_access,
+        19,
+        "sql_exec",
+        json!({"sql":"SELECT 1"}),
+    )
+    .await?;
     ensure!(
         tool_is_error(&changed) && tool_text(&changed).contains("read-only"),
         "{changed}"
     );
     admin.batch_execute("REVOKE intermediate FROM ro").await?;
+    let ro_session = bearer_mcp_open(&client, &url, &ro_access).await?;
     let who = bearer_mcp_sql(
         &client,
         &url,
@@ -1142,15 +1200,16 @@ async fn test_oauth_flow(dir: &Path, port: u16, ca: &Path) -> Result<()> {
     let lost = bearer_mcp_sql(&client, &url, &ro_access, &ro_session, 22, "SELECT 1").await?;
     ensure!(
         tool_is_error(&lost)
-            && tool_text(&lost).contains("state was lost")
+            && tool_text(&lost).contains("no longer open")
             && tool_text(&lost).contains("not executed"),
         "{lost}"
     );
+    let replacement = bearer_mcp_open(&client, &url, &ro_access).await?;
     let next = bearer_mcp_sql(
         &client,
         &url,
         &ro_access,
-        &ro_session,
+        &replacement,
         23,
         "SELECT current_user",
     )
@@ -1309,18 +1368,30 @@ async fn test_read_only_matrix(cfg: &Configs) -> Result<()> {
     Ok(())
 }
 
-async fn test_kill_reconnect(cfg: &Configs) -> Result<()> {
+async fn test_killed_connection(cfg: &Configs) -> Result<()> {
     let mut mcp = McpSession::start(&cfg.root).await?;
+    let handle = mcp.open().await?;
     // Terminate this test connection during a batch. The server can send
     // FATAL before the driver sees EOF, even after returning a result set.
     let response = mcp
-        .call("SELECT 1; SELECT pg_terminate_backend(pg_backend_pid()); SELECT pg_sleep(2)")
+        .exec(
+            &handle,
+            "SELECT 1; SELECT pg_terminate_backend(pg_backend_pid()); SELECT pg_sleep(2)",
+        )
         .await?;
     ensure!(
         tool_is_error(&response) && tool_text(&response).contains("state was lost"),
         "connection loss was not surfaced: {response}"
     );
 
+    ensure!(tool_text(&response).contains("outcome"), "{response}");
+    for _ in 0..2 {
+        let stale = mcp.exec(&handle, "SELECT 1").await?;
+        ensure!(
+            tool_is_error(&stale) && tool_text(&stale).contains("not executed"),
+            "{stale}"
+        );
+    }
     let payload = tool_payload(&mcp.call("SELECT 6 * 7 AS answer").await?)?;
     ensure_eq_json(
         &payload["result_sets"][0]["rows"],
@@ -1352,7 +1423,7 @@ async fn test_authentication(dir: &Path, port: u16, ca: &Path) -> Result<()> {
         )
     };
     // TLS still permits PostgreSQL to request a password. Warn once even
-    // when COPY forces the next call to reconnect.
+    // across multiple fresh connections.
     let mut mcp = McpSession::start(&config(&tls)?).await?;
     let response = mcp.call("COPY (SELECT 1) TO STDOUT").await?;
     ensure!(tool_is_error(&response) && tool_text(&response).contains("discarded"));

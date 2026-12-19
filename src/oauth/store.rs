@@ -116,7 +116,7 @@ pub struct CodeRecord {
 
 pub struct SessionRecord {
     pub id: i64,
-    /// Opaque, never-reused identity for pinning MCP sessions; see the schema.
+    /// Opaque, never-reused identity for pinning SQL connections; see the schema.
     pub principal_id: String,
     pub client_id: String,
     /// SHA-256 of the chain's *current* refresh token; anything else bearing
@@ -955,7 +955,7 @@ CREATE TABLE auth_codes (
 
 CREATE TABLE sessions (
     id                 INTEGER PRIMARY KEY,
-    -- MCP sessions use this random identity because SQLite may recycle rowids.
+    -- SQL connections use this random identity because SQLite may recycle rowids.
     principal_id       TEXT NOT NULL UNIQUE,
     client_id          TEXT NOT NULL,
     username           TEXT NOT NULL,

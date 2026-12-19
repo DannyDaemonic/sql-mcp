@@ -27,7 +27,15 @@ path = "./app.db"
 # read-only only ever tightens. (Contradicts create = true and ":memory:".)
 # read_only = true
 
-# Maximum bytes per stdio line or HTTP request body after initialization.
+# sql_exec uses a fresh connection unless given an ID from sql_session.
+# Set allow_persistent_connections to false to expose only sql_exec(sql).
+# allow_persistent_connections = true
+# max_sessions = 16             # shared by fresh and persistent calls and network sign-ins
+# session_idle_timeout = 28800  # idle seconds before expiry, 0 disables
+# eviction_grace = 300          # idle seconds before pressure eviction, 0 disables
+# With persistence enabled, at least one of the two timers must be nonzero.
+
+# Maximum bytes per stdio line or MCP HTTP POST body, including initialization.
 # Includes JSON overhead and the stdio line ending. Set to 0 for unlimited.
 # max_request_bytes = 67108864  # default 64 MiB
 
@@ -56,12 +64,7 @@ path = "./app.db"
 # [http]
 # listen = "127.0.0.1:8650"
 # trusted_proxy_headers = true # only with a trusted loopback proxy
-# max_sessions = 16
-# request_body_timeout = 120   # seconds per MCP upload after initialization, minimum 1
-# session_idle_timeout and eviction_grace cannot both be 0, or idle sessions
-# would never free their connection slot (startup error if both are 0).
-# session_idle_timeout = 28800  # 0 = unlimited
-# eviction_grace = 300          # 0 disables pressure eviction
+# request_body_timeout = 120   # seconds per MCP upload, minimum 1
 #
 # [http.api_key.claude]
 # key = "change-me-to-a-long-random-key"

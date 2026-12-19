@@ -2,7 +2,7 @@
 name = "sql-mcp"
 version = "0.1.0"
 edition = "2024"
-description = "Deliberately tiny, security-first MCP server exposing one tool: sql_exec(sql). MySQL/MariaDB/PostgreSQL/SQLite."
+description = "Deliberately tiny, security-first MCP server for sql_exec(sql) with optional persistent connections. MySQL/MariaDB/PostgreSQL/SQLite."
 license = "MIT OR Apache-2.0"
 
 [lints.rust]

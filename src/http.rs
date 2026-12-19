@@ -1,5 +1,3 @@
-mod sessions;
-
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -13,25 +11,21 @@ use http_body_util::{BodyExt, Collected, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
 use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
 use rmcp::transport::streamable_http_server::tower::StreamableHttpService;
 use subtle::ConstantTimeEq;
 use tower_service::Service;
 
-use self::sessions::{OwnedSessions, OwnerCheck};
 use crate::SqlServerFactory;
 use crate::config::{ApiKey, HttpConfig};
+use crate::driver::{Identity, PrincipalKey, SessionAccess};
 use crate::oauth::crypto::{ApiLogin, SealedLogin, token_hash};
 use crate::oauth::endpoints::{self, OAuthRuntime};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use secrecy::ExposeSecret;
 
-/// The header rmcp keys MCP sessions on: presented by follow-up requests,
-/// returned on the initialize response.
-const SESSION_ID_HEADER: &str = "mcp-session-id";
 const JSON_MIME_TYPE: &str = "application/json";
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
-const MAX_NO_SESSION_POST_BYTES: usize = 64 * 1024;
 pub(crate) const SHORT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const X_FORWARDED_FOR: &str = "x-forwarded-for";
 const X_REAL_IP: &str = "x-real-ip";
@@ -39,26 +33,6 @@ const X_REAL_IP: &str = "x-real-ip";
 /// How long a connection may take to send its request head. Hyper defaults to
 /// 30s but only when a timer is installed; this makes both explicit.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub(crate) use sessions::current_session;
-
-/// Everything a new MCP session needs to know about who it serves.
-#[derive(Clone)]
-pub struct Identity {
-    pub read_only: bool,
-    pub principal: PrincipalKey,
-}
-
-/// Stable key identifying a principal across requests, used to pin an MCP
-/// session to the credential that created it. Refresh rotation keeps the OAuth
-/// session's `principal_id`, so a refreshed access token continues its session;
-/// that id is random rather than the session's rowid, which sqlite would hand
-/// out again to a later, different user.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum PrincipalKey {
-    ApiKey(String),
-    OAuthSession(String),
-}
 
 /// rmcp clones its context. All copies must lose access to the key as
 /// soon as the SQL handler consumes or discards it.
@@ -74,6 +48,10 @@ impl RequestLogin {
             owner,
             login: Arc::new(std::sync::Mutex::new(Some(login))),
         }
+    }
+
+    pub(crate) fn discard(&self) {
+        self.login.lock().unwrap().take();
     }
 
     pub(crate) fn take_for(&self, owner: &PrincipalKey) -> Result<SealedLogin> {
@@ -192,29 +170,13 @@ pub async fn serve(
         None => "Bearer".into(),
     };
 
-    let sessions = Arc::new(OwnedSessions::new(
-        http.session_idle_timeout,
-        http.max_sessions,
-    ));
-    let session_oauth = oauth.clone();
     let max_request_bytes = servers.limits.request_byte_limit();
     let request_body_timeout = http.request_body_timeout;
-    let service = StreamableHttpService::new(
-        move || servers.new_session(session_oauth.as_deref()),
-        Arc::clone(&sessions),
-        // rmcp has one cap for both phases. The HTTP reader enforces each
-        // phase's own limit, even if a session cap is smaller than 64 KiB.
-        StreamableHttpServerConfig::default()
-            .disable_allowed_hosts()
-            .with_max_request_body_bytes(max_request_bytes.max(MAX_NO_SESSION_POST_BYTES)),
-    );
-
     if let Some(runtime) = &oauth {
-        tokio::spawn(Arc::clone(&sessions).monitor_grants(Arc::clone(runtime)));
+        tokio::spawn(servers.pool.clone().monitor_grants(runtime.clone()));
     }
     eprintln!(
-        "[sql-mcp] http listening on http://{local} ({} api key{}{}; {} database \
-         sessions; {}s request body timeout; {} MCP idle timeout; {} eviction grace).",
+        "[sql-mcp] http listening on http://{local} ({} api key{}{}; {}s request body timeout).",
         auth.api_keys.len(),
         if auth.api_keys.len() == 1 { "" } else { "s" },
         if oauth.is_some() {
@@ -222,14 +184,7 @@ pub async fn serve(
         } else {
             ""
         },
-        http.max_sessions,
         request_body_timeout.as_secs(),
-        http.session_idle_timeout
-            .map(|duration| format!("{}s", duration.as_secs()))
-            .unwrap_or_else(|| "unlimited".to_string()),
-        http.eviction_grace
-            .map(|duration| format!("{}s", duration.as_secs()))
-            .unwrap_or_else(|| "disabled".to_string()),
     );
 
     loop {
@@ -246,16 +201,16 @@ pub async fn serve(
             }
         };
         let io = TokioIo::new(stream);
-        let service = service.clone();
+        let servers = servers.clone();
         let auth = Arc::clone(&auth);
-        let sessions = Arc::clone(&sessions);
+
         let oauth = oauth.clone();
         let challenge = Arc::clone(&challenge);
         tokio::spawn(async move {
-            let hyper_service = service_fn(move |mut request: Request<Incoming>| {
-                let mut service = service.clone();
+            let hyper_service = service_fn(move |request: Request<Incoming>| {
+                let servers = servers.clone();
                 let auth = Arc::clone(&auth);
-                let sessions = Arc::clone(&sessions);
+
                 let oauth = oauth.clone();
                 let challenge = Arc::clone(&challenge);
                 let rate_limit_peer =
@@ -296,61 +251,44 @@ pub async fn serve(
                     let Some(identity) = identity else {
                         return Ok(unauthorized(&challenge));
                     };
-                    let session_id = request
-                        .headers()
-                        .get(SESSION_ID_HEADER)
-                        .and_then(|value| value.to_str().ok());
-                    if let Some(id) = session_id {
-                        match sessions.owner_check(id, &identity.principal) {
-                            OwnerCheck::Match => {}
-                            OwnerCheck::Mismatch => {
-                                return Ok(forbidden(
-                                    "this MCP session belongs to a different credential",
-                                ));
-                            }
-                            OwnerCheck::Unknown => return Ok(session_not_found()),
+                    let mut request = if request.method() == Method::POST {
+                        match receive_mcp_post(request, max_request_bytes, request_body_timeout)
+                            .await
+                        {
+                            Ok(request) => request,
+                            Err(response) => return Ok(response),
                         }
-                    }
-
-                    if request.method() != Method::POST {
-                        auth.strip_credentials(request.headers_mut());
-                        return service.call(request).await;
-                    }
-
-                    let initializing = session_id.is_none();
-                    let mut request = match receive_mcp_post(
-                        request,
-                        initializing,
-                        max_request_bytes,
-                        request_body_timeout,
-                    )
-                    .await
-                    {
-                        Ok(request) => request,
-                        Err(response) => return Ok(response),
+                    } else {
+                        request.map(|_| Full::new(Bytes::new()).boxed())
                     };
                     // The first check keeps unauthenticated requests out of
                     // the body buffer. Rotation or expiry during upload must
                     // also invalidate the request before rmcp dispatches it.
-                    let login = match &identity.principal {
+                    let (login, grant) = match &identity.principal {
                         PrincipalKey::OAuthSession(grant) => {
                             let Some((runtime, token)) =
                                 oauth.as_ref().zip(bearer_token(request.headers()))
                             else {
                                 return Ok(unauthorized(&challenge));
                             };
-                            match endpoints::resolve_access(runtime, token, !initializing).await {
+                            match endpoints::resolve_access(runtime, token, true).await {
                                 Ok(Some(current))
                                     if current.principal_id == *grant
                                         && current.read_only == identity.read_only =>
                                 {
-                                    current.login
+                                    (
+                                        current.login,
+                                        Some(
+                                            runtime
+                                                .session_grant(grant.clone(), identity.read_only),
+                                        ),
+                                    )
                                 }
                                 Ok(_) => return Ok(unauthorized(&challenge)),
                                 Err(error) => return Ok(authentication_error(error)),
                             }
                         }
-                        PrincipalKey::ApiKey(name) if !initializing => {
+                        PrincipalKey::ApiKey(name) => {
                             let Some((account, token)) = api_account(request.headers(), &auth)
                             else {
                                 return Ok(unauthorized(&challenge));
@@ -358,48 +296,33 @@ pub async fn serve(
                             if account.name != *name {
                                 return Ok(unauthorized(&challenge));
                             }
-                            account.login.as_ref().map(|login| login.for_request(token))
+                            (
+                                account.login.as_ref().map(|login| login.for_request(token)),
+                                None,
+                            )
                         }
-                        _ => None,
+                        PrincipalKey::Stdio => {
+                            unreachable!("only HTTP credentials are resolved here")
+                        }
                     };
                     auth.strip_credentials(request.headers_mut());
-                    if !initializing {
-                        if let Some(login) = login {
-                            request
-                                .extensions_mut()
-                                .insert(RequestLogin::new(identity.principal, login));
-                        }
-                        return service.call(request).await;
-                    }
-
-                    let Some((response, init)) =
-                        sessions.admit(identity, service.call(request)).await
-                    else {
-                        return Ok(plain_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "MCP session limit reached",
-                        ));
+                    let access = SessionAccess {
+                        login: login
+                            .map(|login| RequestLogin::new(identity.principal.clone(), login)),
+                        grant,
+                        ..Default::default()
                     };
-                    let response = response?;
-                    if !response.headers().contains_key(SESSION_ID_HEADER) {
-                        return Ok(response);
-                    }
-                    if let (Some(runtime), PrincipalKey::OAuthSession(grant)) =
-                        (oauth.as_deref(), init.principal())
-                    {
-                        // Cover revocation while rmcp set up the worker. It is
-                        // now bound, so later retirements reach it via the monitor.
-                        match runtime.live_grants(vec![grant.clone()]).await {
-                            Ok(live)
-                                if live.get(grant).is_some_and(|&stored_read_only| {
-                                    init.read_only() || !stored_read_only
-                                }) => {}
-                            Ok(_) => return Ok(unauthorized(&challenge)),
-                            Err(error) => return Ok(authentication_error(error)),
-                        }
-                    }
-                    init.commit();
-                    Ok(response)
+                    // Every POST gets its own authenticated handler. Only the
+                    // SQL pool outlives the request, independent of MCP version.
+                    let mut service = StreamableHttpService::new(
+                        move || Ok(servers.server(identity.clone(), None, access.clone())),
+                        Arc::new(NeverSessionManager::default()),
+                        StreamableHttpServerConfig::default()
+                            .with_legacy_session_mode(false)
+                            .disable_allowed_hosts()
+                            .with_max_request_body_bytes(max_request_bytes),
+                    );
+                    service.call(detach_http_head(request)).await
                 }
             });
             // Without a timer hyper cannot arm its header-read timeout, and it
@@ -524,7 +447,6 @@ pub(crate) async fn collect_body(
 
 async fn receive_mcp_post(
     request: Request<Incoming>,
-    initializing: bool,
     max_request_bytes: usize,
     request_body_timeout: Duration,
 ) -> Result<Request<BoxBody<Bytes, Infallible>>, endpoints::HttpResponse> {
@@ -554,28 +476,23 @@ async fn receive_mcp_post(
         ));
     }
     let (parts, body) = request.into_parts();
-    // Keep the existing initialization cap separate from SQL payloads.
-    let (limit, timeout) = if initializing {
-        (MAX_NO_SESSION_POST_BYTES, SHORT_BODY_TIMEOUT)
-    } else {
-        (max_request_bytes, request_body_timeout)
-    };
-    let body = collect_body(body, limit, timeout).await?;
-    if !initializing {
-        return Ok(Request::from_parts(parts, body.boxed()));
-    }
-    let body = body.to_bytes();
-    match serde_json::from_slice::<ClientJsonRpcMessage>(&body) {
-        Ok(ClientJsonRpcMessage::Request(request))
-            if matches!(request.request, ClientRequest::InitializeRequest(_)) => {}
-        Ok(_) => return Err(unexpected_initialize_request()),
-        Err(error) => return Err(json_deserialize_failed(&error.to_string())),
-    }
+    let body = collect_body(body, max_request_bytes, request_body_timeout).await?;
+    Ok(Request::from_parts(parts, body.boxed()))
+}
 
-    Ok(Request::from_parts(
-        parts,
-        Full::new(body).map_err(|never| match never {}).boxed(),
-    ))
+// Hyper can slice the URI and every header from the same allocation as
+// the bearer token. Give rmcp an independent head before queueing SQL.
+fn detach_http_head<B>(request: Request<B>) -> Request<B> {
+    let (parts, body) = request.into_parts();
+    let mut request = Request::new(body);
+    *request.method_mut() = parts.method;
+    *request.version_mut() = parts.version;
+    for (name, value) in &parts.headers {
+        let name = http::HeaderName::from_bytes(name.as_str().as_bytes()).expect("valid name");
+        let value = http::HeaderValue::from_bytes(value.as_bytes()).expect("valid header");
+        request.headers_mut().append(name, value);
+    }
+    request
 }
 
 fn plain_error(status: StatusCode, message: &'static str) -> endpoints::HttpResponse {
@@ -610,38 +527,6 @@ fn authentication_error(error: anyhow::Error) -> endpoints::HttpResponse {
 
 fn forbidden(message: &'static str) -> endpoints::HttpResponse {
     plain_error(StatusCode::FORBIDDEN, message)
-}
-
-fn session_not_found() -> endpoints::HttpResponse {
-    plain_error(StatusCode::NOT_FOUND, "unknown MCP session")
-}
-
-fn unexpected_initialize_request() -> Response<BoxBody<Bytes, Infallible>> {
-    Response::builder()
-        .status(StatusCode::UNPROCESSABLE_ENTITY)
-        .header(header::CONTENT_TYPE, "text/plain")
-        .body(
-            Full::new(Bytes::from_static(
-                b"Unexpected message, expect initialize request",
-            ))
-            .map_err(|never| match never {})
-            .boxed(),
-        )
-        .expect("static response")
-}
-
-fn json_deserialize_failed(error: &str) -> Response<BoxBody<Bytes, Infallible>> {
-    Response::builder()
-        .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-        .header(header::CONTENT_TYPE, "text/plain")
-        .body(
-            Full::new(Bytes::from(format!(
-                "fail to deserialize request body {error}"
-            )))
-            .map_err(|never| match never {})
-            .boxed(),
-        )
-        .expect("static response")
 }
 
 #[cfg(test)]
@@ -748,6 +633,24 @@ mod tests {
         // RFC 9110 §11.1 and RFC 6750 §2.1. Only the scheme ignores case.
         assert!(resolve(Some("bearer  correct-horse-battery")).is_some());
         assert!(resolve(Some("Bearer CORRECT-HORSE-BATTERY")).is_none());
+    }
+
+    #[test]
+    fn dispatch_does_not_hold_the_original_header_buffer() {
+        use std::sync::Arc;
+        let allocation: Arc<[u8]> = Arc::from(&b"tools/list secret"[..]);
+        let weak = Arc::downgrade(&allocation);
+        let head = bytes::Bytes::from_owner(allocation);
+        let mut request = http::Request::new(());
+        request.headers_mut().insert(
+            "mcp-method",
+            HeaderValue::from_maybe_shared(head.slice(..10)).unwrap(),
+        );
+        drop(head);
+        assert!(weak.upgrade().is_some());
+        let request = super::detach_http_head(request);
+        assert_eq!(request.headers()["mcp-method"], "tools/list");
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

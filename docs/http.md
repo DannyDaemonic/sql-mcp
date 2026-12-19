@@ -17,8 +17,8 @@ a key or OAuth, use [stdio](../README.md#configure).
   [read-only checks](read-only.md).
 - Clients send `Authorization: Bearer <key>` by default. To use a different
   header, set `header = "X-Api-Key"` under `[http.api_key]` and send the key
-  directly in that header. Switching keys on an existing `Mcp-Session-Id`
-  returns HTTP 403.
+  directly in that header. Authenticate every request. Each key has its
+  own SQL connections, even if two keys use the same database account.
 - Plain HTTP exposes keys in transit. Use a TLS-terminating reverse proxy or
   a private tunnel for remote access. OAuth requires an HTTPS issuer except
   for local development.
@@ -35,10 +35,11 @@ proxy's TCP address. Configure the proxy to append the observed peer to
 
 ## Request limits
 
-After initialization, `[database] max_request_bytes` limits each MCP POST
-body to 64 MiB by default, including the JSON envelope and escaping.
-Set it to `0` to disable this cap. The server returns HTTP 413 if the
-declared size exceeds the cap or a chunked upload crosses it.
+`[database] max_request_bytes` limits every MCP POST body to 64 MiB by
+default, including the JSON envelope and escaping. A small limit can block
+initialization or discovery. Set it to `0` to disable this cap. The server
+returns HTTP 413 if the declared size exceeds the cap or a chunked upload
+crosses it.
 
 `[http] request_body_timeout` allows 120 seconds by default to receive
 the entire body of each such request. Set it to a positive number of
@@ -46,38 +47,66 @@ seconds. A stalled or slow upload that exceeds this deadline gets HTTP
 408. The deadline ends before SQL execution. An OAuth access token must
 still be valid when the complete MCP request arrives.
 
-Initialization and OAuth bodies keep separate limits of 64 KiB and
-30 seconds. Clients have 30 seconds to send HTTP headers. Check your
-reverse proxy's body size and timeout settings when allowing large uploads.
+OAuth request bodies have separate limits of 64 KiB and 30 seconds.
+Clients have 30 seconds to send HTTP headers. Check your reverse proxy's
+body size and timeout settings when allowing large uploads.
 
 ## Sessions and capacity
 
-Each MCP session opens its own database connection on the first `sql_exec`.
-Transactions, temporary tables and session settings persist across calls.
-Two sessions using the same token still have independent connections.
+Both stdio and HTTP use a fresh database connection for each `sql_exec`
+call unless you supply a `connection_id`. Omitting the ID and passing JSON
+`null` have the same effect. Statements in one call share a connection.
+Committed changes persist, including in SQLite `:memory:` for the lifetime
+of the process. Discarding a connection does not make a batch atomic.
 
-| Setting under `[http]` | Default | Effect |
+For work spanning calls, such as a transaction or a restore in batches,
+open a connection first. Copy the returned ID exactly.
+
+| Tool | Arguments | Result |
 | --- | --- | --- |
-| `max_sessions` | 16 | Connection limit for SQL and network sign-ins |
-| `session_idle_timeout` | 28800 | Seconds without MCP activity before session expiry, or 0 for unlimited |
-| `eviction_grace` | 300 | Idle seconds before a connection can be reclaimed under pressure, or 0 to disable eviction |
+| `sql_session` | `{"action":"open"}` | `{"connection_id":"<id>"}` after connecting and checking access |
+| `sql_exec` | `{"connection_id":"<id>","sql":"BEGIN"}` | [Normal SQL results](../README.md#query-results) |
+| `sql_session` | `{"action":"status","connection_id":"<id>"}` | `{"status":"idle"}` or `{"status":"busy"}` |
+| `sql_session` | `{"action":"close","connection_id":"<id>"}` | `{"closed":true}` |
 
-At least one timeout must be nonzero. MCP requests reset the idle timer.
-TCP and SSE keepalives do not. Set the timeout longer than the longest query
-you want to allow, since expiry can interrupt a running query. An idle session
-can hold locks and open transactions. Database timeouts such as MySQL's
-`wait_timeout` can close connections independently of MCP traffic.
+Use the same ID through `COMMIT` or `ROLLBACK`. Check the result before
+closing. Close rejects queued and new calls, waits for running SQL to finish
+and discards the connection without committing. Ordinary SQL errors leave
+the connection available for recovery. Status reports the server's current
+view without probing the database. An idle connection can hold locks.
 
-When the pool fills, sql-mcp evicts the least recently used idle connection
-that has passed the grace period. It skips executing connections. If none
-qualify, the new call gets a capacity error and can retry later. The evicted
-session's next call reports the lost state without running its SQL. A later
-call reconnects.
+HTTP uses stateless Streamable HTTP for all supported MCP versions. There
+is no `Mcp-Session-Id`. Each ID belongs to the API key or OAuth sign-in
+that opened it. Token refresh preserves access. Multiple IDs can coexist.
+Chats or forks using the same credentials and ID share one transaction
+and run sequentially. Open separate connections for independent work.
+Route calls for an ID to the process that opened it.
 
-The limit on live MCP sessions, including those without a database connection,
-is the greater of 4,096 and 64 times `max_sessions`. New initializations receive
-HTTP 503 at capacity. Clients should send `DELETE` when finished. Keep a finite
-`session_idle_timeout` to reclaim abandoned sessions.
+| Setting under `[database]` | Default | Effect |
+| --- | --- | --- |
+| `allow_persistent_connections` | `true` | Set to `false` to expose only `sql_exec(sql)` and reject any `connection_id` |
+| `max_sessions` | 16 | Shared slots for fresh calls, persistent connections and network sign-ins, minimum 1 |
+| `session_idle_timeout` | 28800 | Idle seconds before expiry, or 0 to disable expiry |
+| `eviction_grace` | 300 | Idle seconds before pressure eviction, or 0 to disable eviction |
+
+With persistence enabled, at least one timer must be nonzero. Idle time
+starts after open and restarts when a dispatched SQL batch finishes.
+Running SQL pauses the timer. Status, MCP traffic and calls cancelled
+before dispatch do not reset it. With expiry disabled an abandoned
+transaction can hold locks indefinitely.
+
+When full, the pool first reclaims expired connections and known disconnects.
+SQL calls that need a slot can then evict idle connections past the grace
+period, starting with the oldest unused connection and then the least
+recently used one. Even a failed SQL batch counts as use. If none qualify,
+the call gets a capacity error. Network sign-ins never evict live connections.
+
+Closed, lost, expired and evicted IDs stay invalid. A new ID starts fresh.
+sql-mcp never retries SQL. If a connection breaks or a request is cancelled
+after dispatch, a statement may have taken effect. Check before retrying.
+Closing a pending HTTP response cancels the request. Standalone HTTP
+cancellation notifications cannot target another request. A statement
+already running in the database may finish in either case.
 
 ## OAuth sign-in
 
@@ -134,10 +163,9 @@ server-wide requirement locks the checkbox on. It is hidden for `:memory:`.
 
 ## Credentials in memory
 
-HTTP sessions keep the principal identity and access policy. They open a
-network database connection on demand. A queued SQL request can hold an
-encrypted login and the key to open it until the session is available. If
-the connection is still live, sql-mcp drops the key before running SQL.
+The connection pool tracks the principal and access policy. Opening a
+network connection uses a one-time login from the authenticated request.
+Calls using an existing connection discard the login before queueing.
 
 - **API keys.** After startup validation, sql-mcp keeps a SHA-256 verifier
   for each key. It encrypts the database login in memory with
@@ -154,8 +182,8 @@ the connection is still live, sql-mcp drops the key before running SQL.
   guesses quickly. Prefer `password_hash` with Argon2id.
 
 sql-mcp wipes its secret buffers and Argon2 workspace on drop. It discards
-the HTTP request headers and URI before queuing MCP calls, since they can
-share memory with the authentication header.
+the original HTTP headers and URI before queuing MCP calls, since they
+can share memory with the authentication header.
 
 ### Upstream database driver limitations
 
@@ -239,7 +267,7 @@ With `:memory:`, each restart starts with fresh grants.
 - At the global or per-user sign-in limit, sql-mcp retires the grant whose
   last issuance or refresh was earliest. SQL calls do not affect this order.
   Lowering a limit also retires excess grants at startup. Retirement closes
-  associated MCP sessions and blocks queued SQL. Already dispatched
+  associated SQL connections and blocks queued SQL. Already dispatched
   statements can finish.
 - Removing a user and restarting suspends their grants. Restoring the user
   unchanged can reactivate unexpired tokens. Disabling OAuth leaves grants
@@ -250,7 +278,7 @@ With `:memory:`, each restart starts with fresh grants.
   connections can continue until closed by a restart or session termination.
 
 Keep the same user policy on all processes sharing a store. Stop old processes
-before changing policy. MCP sessions and sign-in forms are local to one process.
+before changing policy. SQL connections and sign-in forms are local to one process.
 
 ## Sign-in limits and troubleshooting
 
